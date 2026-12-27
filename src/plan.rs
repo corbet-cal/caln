@@ -186,15 +186,23 @@ fn series(
         out.unplaced = true;
         return;
     };
-    let rule = members
+    let rules: Vec<&Value> = members
         .get("recurrenceRule")
         .filter(|r| !r.is_null())
-        .or_else(|| members.get("recurrenceRules")?.as_array()?.first());
+        .into_iter()
+        .chain(
+            members
+                .get("recurrenceRules")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+        .collect();
     let overrides = members
         .get("recurrenceOverrides")
         .and_then(Value::as_object)
         .filter(|o| !o.is_empty());
-    out.recurring = rule.is_some() || overrides.is_some();
+    out.recurring = !rules.is_empty() || overrides.is_some();
     // the first and last local starts that the changed occurrences name
     let (mut first, mut last) = (start, start);
     for (key, patch) in overrides.into_iter().flatten() {
@@ -209,7 +217,7 @@ fn series(
         }
     }
     let (near, far) = ahead(moment);
-    let windowed = rule.is_some();
+    let windowed = !rules.is_empty();
     let span = if windowed {
         let low = from.saturating_add(near).saturating_sub(SLACK);
         let high = to.saturating_add(far).saturating_add(SLACK);
@@ -218,9 +226,12 @@ fn series(
         // finitely many occurrences: all at once
         (stamp(first - 3 * DAY), stamp(last + 3 * DAY))
     };
-    if let Some(rule) = rule {
-        out.done = rule_end(members, rule)
-            .is_some_and(|end| to.saturating_add(near) - SLACK > end.max(last) + SLACK);
+    if !rules.is_empty() {
+        let end = rules
+            .iter()
+            .map(|r| rule_end(members, r))
+            .try_fold(i64::MIN, |max, end| Some(max.max(end?)));
+        out.done = end.is_some_and(|end| to.saturating_add(near) - SLACK > end.max(last) + SLACK);
     }
     let found = calz::expand(members, span, &tz);
     out.unplaced = found.unplaced.is_some();
