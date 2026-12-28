@@ -14,6 +14,8 @@ pub mod pg;
 mod plan;
 
 pub use cal::change::Change;
+pub use cal::convention::agent::Context;
+pub use cal::convention::envelope::{Actor, Cause, Envelope, EnvelopeId, RunId};
 pub use cal::convention::party::Party;
 pub use cal::convention::reference::Reference;
 pub use cal::convention::time::{Instant, Zone};
@@ -61,13 +63,37 @@ const OVERRIDE_MEMBERS: [&str; 7] = [
 ];
 
 /// When an event takes place: all that the clock keeps of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "EventTimesWire")]
 pub struct EventTimes {
     pub id: CalendarEventId,
     /// The event's iCalendar `SEQUENCE`. A lower one than stored is a late
     /// delivery and is ignored.
     pub sequence: u32,
     time: Time,
+}
+
+#[derive(Deserialize)]
+struct EventTimesWire {
+    id: CalendarEventId,
+    sequence: u32,
+    time: Time,
+}
+
+/// Never prints raw event members.
+impl fmt::Debug for EventTimes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventTimes")
+            .field("id", &self.id)
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Anchor {
+    pub first_start: Instant,
+    pub duration_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +110,8 @@ pub(crate) enum Time {
     Series {
         floating: Zone,
         members: Map<String, Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<Anchor>,
     },
 }
 
@@ -92,6 +120,67 @@ fn only(of: &Map<String, Value>, keep: &[&str]) -> Map<String, Value> {
         .filter(|(k, _)| keep.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+fn sanitize_members(event: &Map<String, Value>) -> Result<Map<String, Value>> {
+    // A reader that lost part of the series says so; a clock on the rest
+    // would remind of the wrong times.
+    if event.contains_key(calz::UNREADABLE) {
+        return Err(plan::unplaceable());
+    }
+    let mut members = only(event, &TIME_MEMBERS);
+    match members.get_mut("recurrenceOverrides") {
+        Some(Value::Object(all)) => {
+            for patch in all.values_mut() {
+                match patch {
+                    Value::Object(p) => *p = only(p, &OVERRIDE_MEMBERS),
+                    _ => return Err(plan::unplaceable()),
+                }
+            }
+        }
+        Some(Value::Null) | None => {}
+        Some(_) => return Err(plan::unplaceable()),
+    }
+    Ok(members)
+}
+
+impl TryFrom<EventTimesWire> for EventTimes {
+    type Error = Refusal;
+
+    fn try_from(wire: EventTimesWire) -> Result<Self> {
+        let time = match wire.time {
+            Time::Single {
+                start,
+                end,
+                zone,
+                cancelled,
+            } => Time::Single {
+                start,
+                end,
+                zone,
+                cancelled,
+            },
+            Time::Series {
+                floating,
+                members,
+                anchor,
+            } => {
+                if anchor.is_some_and(|a| a.duration_ms < 0) {
+                    return Err(plan::unplaceable());
+                }
+                Time::Series {
+                    floating,
+                    members: sanitize_members(&members)?,
+                    anchor,
+                }
+            }
+        };
+        Ok(EventTimes {
+            id: wire.id,
+            sequence: wire.sequence,
+            time,
+        })
+    }
 }
 
 impl EventTimes {
@@ -105,23 +194,15 @@ impl EventTimes {
         floating: Zone,
         event: &Map<String, Value>,
     ) -> Result<Self> {
-        // A reader that lost part of the series says so; a clock on the rest
-        // would remind of the wrong times.
-        if event.contains_key(calz::UNREADABLE) {
-            return Err(plan::unplaceable());
-        }
-        let mut members = only(event, &TIME_MEMBERS);
-        if let Some(Value::Object(all)) = members.get_mut("recurrenceOverrides") {
-            for patch in all.values_mut() {
-                if let Value::Object(p) = patch {
-                    *p = only(p, &OVERRIDE_MEMBERS);
-                }
-            }
-        }
+        let members = sanitize_members(event)?;
         Ok(EventTimes {
             id,
             sequence,
-            time: Time::Series { floating, members },
+            time: Time::Series {
+                floating,
+                members,
+                anchor: None,
+            },
         })
     }
 
@@ -132,7 +213,7 @@ impl EventTimes {
         let (id, sequence) = (event.id, event.sequence);
         let zone = event.when.zone().clone();
         let tz = calz::zone(zone.as_str()).ok_or_else(plan::unplaceable)?;
-        let (start, duration, whole_days) = match &event.when {
+        let (start, duration, whole_days, anchor) = match &event.when {
             When::Timed { start, end, .. } if !series => {
                 let time = Time::Single {
                     start: *start,
@@ -144,11 +225,20 @@ impl EventTimes {
             }
             When::Timed { start, end, .. } => {
                 let local = plan::local(*start, &tz)?;
-                let seconds = (end.unix_ms() - start.unix_ms()) / 1000;
-                (local, format!("PT{seconds}S"), false)
+                let duration_ms = end.unix_ms() - start.unix_ms();
+                let seconds = (duration_ms + 999) / 1000;
+                (
+                    local,
+                    format!("PT{seconds}S"),
+                    false,
+                    Some(Anchor {
+                        first_start: *start,
+                        duration_ms,
+                    }),
+                )
             }
             When::AllDay { first, days, .. } => {
-                (format!("{first}T00:00:00"), format!("P{days}D"), true)
+                (format!("{first}T00:00:00"), format!("P{days}D"), true, None)
             }
         };
         let mut members = Map::new();
@@ -164,7 +254,16 @@ impl EventTimes {
         if cancelled {
             members.insert("status".into(), "cancelled".into());
         }
-        Self::from_jscalendar(id, sequence, zone, &members)
+        let members = sanitize_members(&members)?;
+        Ok(EventTimes {
+            id,
+            sequence,
+            time: Time::Series {
+                floating: zone,
+                members,
+                anchor,
+            },
+        })
     }
 
     pub(crate) fn time(&self) -> &Time {
@@ -254,8 +353,7 @@ impl Alarm {
 pub struct DueKey {
     pub owner: Owner,
     pub reminder: ReminderId,
-    /// The occurrence's original local start; empty for a single event and for
-    /// a fixed instant.
+    /// The occurrence's original local start; empty for a fixed instant.
     pub occurrence: String,
     /// The planned time, for the receiver to judge what is too late.
     pub at: Instant,
@@ -266,6 +364,7 @@ pub struct DueKey {
 pub struct Due {
     pub key: DueKey,
     pub event: CalendarEventId,
+    pub envelope_id: EnvelopeId,
     pub to: Option<Party>,
     pub rule: Option<String>,
     pub about: Option<Reference>,
@@ -279,6 +378,7 @@ impl fmt::Debug for Due {
         f.debug_struct("Due")
             .field("key", &self.key)
             .field("event", &self.event)
+            .field("envelope_id", &self.envelope_id)
             .field("missed", &self.missed)
             .finish_non_exhaustive()
     }
@@ -294,6 +394,45 @@ impl Due {
             rule: self.rule.clone(),
             about: self.about.clone(),
         }
+    }
+
+    /// The envelope payload: ids and state only, including owner, occurrence
+    /// and missed status so receivers can tell identical ids across owners apart.
+    pub fn data(&self) -> Value {
+        let mut v = self.change().data();
+        if let Value::Object(map) = &mut v {
+            if let Ok(owner) = serde_json::to_value(self.key.owner) {
+                map.insert("owner".into(), owner);
+            }
+            if !self.key.occurrence.is_empty() {
+                map.insert("occurrence".into(), self.key.occurrence.clone().into());
+            }
+            map.insert("missed".into(), self.missed.into());
+        }
+        v
+    }
+
+    /// The envelope of this report, made in a call's context.
+    pub fn envelope(&self, cx: &Context, at: Instant, adapter: Option<&str>) -> Result<Envelope> {
+        self.envelope_with(cx.actor.clone(), cx.cause.clone(), cx.run, at, adapter)
+    }
+
+    /// The envelope of this report, carrying a stable id across retries.
+    pub fn envelope_with(
+        &self,
+        actor: Actor,
+        cause: Cause,
+        run: Option<RunId>,
+        at: Instant,
+        adapter: Option<&str>,
+    ) -> Result<Envelope> {
+        let mut e = self
+            .change()
+            .envelope_with(actor, cause, run, at, adapter)?;
+        e.id = self.envelope_id;
+        e.data = self.data();
+        e.check()?;
+        Ok(e)
     }
 }
 
@@ -345,6 +484,9 @@ pub trait Clock {
 
     /// What is due up to `now` and not leased to somebody, at most `limit`.
     fn take(&mut self, take: &Take) -> Result<Batch>;
+
+    /// Whether a leased report is still valid to send.
+    fn still_due(&mut self, key: &DueKey) -> Result<bool>;
 
     /// Settles reports. Confirming again, or confirming a time that no longer
     /// holds, changes nothing. Returns how many were settled by this call.

@@ -2,13 +2,14 @@
 
 use crate::common::*;
 use crate::pg::TestPg;
+use cal::convention::external::External;
 use cal::id::{AnyId, CalendarId, MailboxId};
 use cal::noun::{Frequency, NewEvent, RecurrenceRule};
 use caln::memory::Memory;
 use caln::pg::Pg;
 use caln::{
-    Alarm, CalendarEvent, Change, Clock, Code, EventStatus, EventTimes, Moment, Owner, Reference,
-    Trigger, When,
+    Actor, Alarm, CalendarEvent, Cause, Change, Clock, Code, EventStatus, EventTimes, Moment,
+    Owner, Reference, Trigger, When,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -50,6 +51,22 @@ on_both!(
     repeated_writes_and_refusals
     forgetting_a_party
     the_roots_nouns
+    remove_reminder_before_delayed_add
+    cancel_at_same_sequence_survives_replay
+    move_away_and_back_preserves_lease
+    still_due_rechecks_cancel_and_forget
+    single_event_becoming_recurring_keeps_occurrence
+    retry_after_lease_expiry_keeps_envelope_id
+    unplaced_override_keeps_subsequent_days
+    on_day_after_finished_occurrence_is_not_reported
+    daily_series_at_second_repeated_hour
+    subsecond_recurring_event_not_truncated
+    before_start_clamps_to_year_zero_midnight
+    deserialized_event_times_strips_title_and_hides_debug
+    two_owners_payloads_distinct_and_carry_missed
+    lease_starts_after_extending_stale_series
+    leased_overdue_entries_skipped_in_take
+    a_series_that_cannot_be_placed_does_not_keep_the_clock_awake
 );
 
 fn put(c: &mut dyn Clock, event: EventTimes, now: &str) {
@@ -671,4 +688,619 @@ fn two_owners_with_the_same_event_id(c: &mut dyn Clock) {
     assert_eq!(c.forget(mailbox, &person(7)).unwrap(), 0);
     assert_eq!(drain(c, "2027-03-02T00:00:00Z"), ["2027-03-01T13:00Z"]);
     assert_eq!(next(c), None);
+}
+
+fn remove_reminder_before_delayed_add(c: &mut dyn Clock) {
+    let now = "2027-02-01T00:00:00Z";
+    put(c, meeting(1, 0, "2027-03-01T10:00:00"), now);
+    c.remove_reminder(owner(1), rid(1)).unwrap();
+    let res = c.add_reminders(owner(1), &[alarm(1, 1, before(0))], at(now));
+    assert_eq!(res.unwrap_err().code, Code::Conflict);
+    assert!(drain(c, "2027-04-01T00:00:00Z").is_empty());
+    assert_eq!(next(c), None);
+}
+
+fn cancel_at_same_sequence_survives_replay(c: &mut dyn Clock) {
+    let now = "2027-02-01T00:00:00Z";
+    let cancelled = json!({
+        "start": "2027-03-01T10:00:00",
+        "timeZone": ZURICH,
+        "duration": "PT1H",
+        "status": "cancelled"
+    });
+    put(c, meeting(1, 0, "2027-03-01T10:00:00"), now);
+    add(c, alarm(1, 1, before(0)), now);
+    put(c, event(1, 0, ZURICH, cancelled.clone()), now);
+    assert_eq!(next(c), None);
+    // replay the active version at the same sequence: cancellation holds
+    put(c, meeting(1, 0, "2027-03-01T10:00:00"), now);
+    assert_eq!(next(c), None);
+    assert!(drain(c, "2027-04-01T00:00:00Z").is_empty());
+    // higher sequence uncancels
+    put(c, meeting(1, 1, "2027-03-01T10:00:00"), now);
+    assert_eq!(next(c).unwrap(), "2027-03-01T09:00:00.000Z");
+
+    // out-of-order at same sequence: cancel first, active second
+    put(c, event(2, 0, ZURICH, cancelled), now);
+    add(c, alarm(2, 2, before(0)), now);
+    put(c, meeting(2, 0, "2027-03-01T10:00:00"), now);
+    assert_eq!(drain(c, "2027-04-01T00:00:00Z"), ["2027-03-01T09:00Z"]);
+}
+
+fn move_away_and_back_preserves_lease(c: &mut dyn Clock) {
+    let now = "2027-02-01T00:00:00Z";
+    put(c, meeting(1, 0, "2027-03-01T10:00:00"), now);
+    add(c, alarm(1, 1, before(0)), now);
+    let first = c.take(&ask("2027-03-01T09:00:00Z")).unwrap().due;
+    assert_eq!(first.len(), 1);
+    put(
+        c,
+        meeting(1, 1, "2027-03-01T11:00:00"),
+        "2027-03-01T09:00:10Z",
+    );
+    put(
+        c,
+        meeting(1, 2, "2027-03-01T10:00:00"),
+        "2027-03-01T09:00:20Z",
+    );
+    // Worker A's lease runs until 09:01:00Z
+    assert!(c.take(&ask("2027-03-01T09:00:30Z")).unwrap().due.is_empty());
+    let second = c.take(&ask("2027-03-01T09:01:00Z")).unwrap().due;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].key, first[0].key);
+    assert_eq!(second[0].envelope_id, first[0].envelope_id);
+}
+
+fn still_due_rechecks_cancel_and_forget(c: &mut dyn Clock) {
+    let now = "2027-02-01T00:00:00Z";
+    put(c, meeting(1, 0, "2027-03-01T10:00:00"), now);
+    add(c, alarm(1, 1, before(0)), now);
+    put(c, meeting(2, 0, "2027-03-01T10:00:00"), now);
+    let mut to_outsider = alarm(2, 2, before(0));
+    to_outsider.to = Some(outsider("anna@example.org"));
+    add(c, to_outsider, now);
+    put(c, meeting(3, 0, "2027-03-01T10:00:00"), now);
+    add(c, alarm(3, 3, before(0)), now);
+
+    let due = c.take(&ask("2027-03-01T09:00:00Z")).unwrap().due;
+    assert_eq!(due.len(), 3);
+    for d in &due {
+        assert!(c.still_due(&d.key).unwrap());
+    }
+    let k1 = &due.iter().find(|d| d.key.reminder == rid(1)).unwrap().key;
+    let k2 = &due.iter().find(|d| d.key.reminder == rid(2)).unwrap().key;
+    let k3 = &due.iter().find(|d| d.key.reminder == rid(3)).unwrap().key;
+
+    let cancelled = json!({
+        "start": "2027-03-01T10:00:00",
+        "timeZone": ZURICH,
+        "duration": "PT1H",
+        "status": "cancelled"
+    });
+    put(c, event(1, 1, ZURICH, cancelled), "2027-03-01T09:00:10Z");
+    assert!(!c.still_due(k1).unwrap());
+    assert_eq!(c.confirm(std::slice::from_ref(k1)).unwrap(), 0);
+
+    assert_eq!(
+        c.forget(owner(1), &outsider("anna@example.org")).unwrap(),
+        1
+    );
+    assert!(!c.still_due(k2).unwrap());
+    assert_eq!(c.confirm(std::slice::from_ref(k2)).unwrap(), 0);
+
+    assert!(c.still_due(k3).unwrap());
+    put(
+        c,
+        meeting(3, 1, "2027-03-01T11:00:00"),
+        "2027-03-01T09:00:20Z",
+    );
+    assert!(!c.still_due(k3).unwrap());
+    assert_eq!(c.confirm(std::slice::from_ref(k3)).unwrap(), 0);
+
+    let moved = c.take(&ask("2027-03-01T10:00:00Z")).unwrap().due;
+    assert_eq!(moved.len(), 1);
+    assert!(c.still_due(&moved[0].key).unwrap());
+    assert_eq!(c.confirm(&[moved[0].key.clone()]).unwrap(), 1);
+    assert!(!c.still_due(&moved[0].key).unwrap());
+}
+
+fn single_event_becoming_recurring_keeps_occurrence(c: &mut dyn Clock) {
+    let now = "2027-02-01T00:00:00Z";
+    // via from_jscalendar
+    put(c, meeting(1, 0, "2027-03-01T10:00:00"), now);
+    add(c, alarm(1, 1, before(60)), now);
+    add(
+        c,
+        alarm(
+            2,
+            1,
+            Moment::Trigger(Trigger::At(at("2027-03-01T08:30:00Z"))),
+        ),
+        now,
+    );
+    assert_eq!(
+        drain(c, "2027-03-01T09:00:00Z"),
+        ["2027-03-01T08:00Z", "2027-03-01T08:30Z"]
+    );
+    let recurring = json!({
+        "start": "2027-03-01T10:00:00",
+        "timeZone": ZURICH,
+        "duration": "PT1H",
+        "recurrenceRule": {"frequency": "daily", "count": 2}
+    });
+    put(c, event(1, 1, ZURICH, recurring), "2027-03-01T09:00:00Z");
+    assert_eq!(drain(c, "2027-03-05T00:00:00Z"), ["2027-03-02T08:00Z"]);
+
+    // via from_event
+    let mut noun = CalendarEvent {
+        id: eid(2),
+        calendar: CalendarId::from(AnyId::for_test(3)),
+        uid: "single-to-series@example.org".to_owned(),
+        sequence: 0,
+        title: "Standup".to_owned(),
+        when: When::timed(
+            at("2027-03-01T09:00:00Z"),
+            at("2027-03-01T10:00:00Z"),
+            zone(ZURICH),
+        )
+        .unwrap(),
+        location: None,
+        description: None,
+        status: EventStatus::Confirmed,
+        free_busy_status: cal::noun::FreeBusyStatus::Busy,
+        organizer: None,
+        participants: Vec::new(),
+        recurrence_rules: Vec::new(),
+    };
+    put(c, EventTimes::from_event(&noun).unwrap(), now);
+    add(c, alarm(3, 2, before(60)), now);
+    assert_eq!(drain(c, "2027-03-01T09:00:00Z"), ["2027-03-01T08:00Z"]);
+    noun.sequence = 1;
+    noun.recurrence_rules = vec![RecurrenceRule {
+        frequency: Frequency::Daily,
+        interval: None,
+        by_day: Vec::new(),
+        by_month_day: Vec::new(),
+        by_month: Vec::new(),
+        count: Some(2),
+        until: None,
+    }];
+    put(
+        c,
+        EventTimes::from_event(&noun).unwrap(),
+        "2027-03-01T09:00:00Z",
+    );
+    assert_eq!(drain(c, "2027-03-05T00:00:00Z"), ["2027-03-02T08:00Z"]);
+}
+
+fn retry_after_lease_expiry_keeps_envelope_id(c: &mut dyn Clock) {
+    let now = "2027-02-01T00:00:00Z";
+    put(c, meeting(1, 0, "2027-03-01T10:00:00"), now);
+    add(c, alarm(1, 1, before(0)), now);
+    let cause = Cause::Outside(External::new("caln", "tick", "1").unwrap());
+    let first = c.take(&ask("2027-03-01T09:00:00Z")).unwrap().due;
+    assert_eq!(first.len(), 1);
+    let env1 = first[0]
+        .envelope_with(
+            Actor::rule("cal.n.remind"),
+            cause.clone(),
+            None,
+            at("2027-03-01T09:00:00Z"),
+            None,
+        )
+        .unwrap();
+
+    let second = c.take(&ask("2027-03-01T09:01:00Z")).unwrap().due;
+    assert_eq!(second.len(), 1);
+    let env2 = second[0]
+        .envelope_with(
+            Actor::rule("cal.n.remind"),
+            cause,
+            None,
+            at("2027-03-01T09:01:00Z"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(first[0].envelope_id, second[0].envelope_id);
+    assert_eq!(env1.id, env2.id);
+
+    put(
+        c,
+        meeting(1, 1, "2027-03-01T11:00:00"),
+        "2027-03-01T09:01:10Z",
+    );
+    let moved = c.take(&ask("2027-03-01T10:00:00Z")).unwrap().due;
+    assert_eq!(moved.len(), 1);
+    assert_ne!(moved[0].envelope_id, first[0].envelope_id);
+}
+
+fn unplaced_override_keeps_subsequent_days(c: &mut dyn Clock) {
+    let start = "2027-01-01T00:00:00Z";
+    let series = json!({
+        "start": "2027-01-01T10:00:00",
+        "timeZone": ZURICH,
+        "duration": "PT1H",
+        "recurrenceRule": {"frequency": "daily"},
+        "recurrenceOverrides": {
+            "2029-01-01T10:00:00": {"timeZone": "Nowhere/Here"}
+        }
+    });
+    put(c, event(1, 0, ZURICH, series), start);
+    add(c, alarm(1, 1, before(0)), start);
+    let resume = "2029-01-10T12:00:00Z";
+    let mut saw_unplaced = false;
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        let batch = c.take(&ask(resume)).unwrap();
+        if batch.unplaced.contains(&(owner(1), rid(1))) {
+            saw_unplaced = true;
+        }
+        if batch.due.is_empty() {
+            break;
+        }
+        let keys: Vec<_> = batch.due.iter().map(|d| d.key.clone()).collect();
+        assert_eq!(c.confirm(&keys).unwrap(), keys.len() as u64);
+        seen.extend(
+            keys.iter()
+                .map(|k| k.at.to_string().replace(":00.000Z", "Z")),
+        );
+    }
+    assert!(saw_unplaced);
+    assert!(seen.contains(&"2028-12-31T09:00Z".to_owned()));
+    assert!(!seen.contains(&"2029-01-01T09:00Z".to_owned()));
+    for day in 2..=10 {
+        assert!(
+            seen.contains(&format!("2029-01-{day:02}T09:00Z")),
+            "missing 2029-01-{day:02}"
+        );
+    }
+    assert_eq!(next(c).unwrap(), "2029-01-11T09:00:00.000Z");
+}
+
+fn on_day_after_finished_occurrence_is_not_reported(c: &mut dyn Clock) {
+    let series = json!({
+        "start": "2027-03-01T09:00:00",
+        "timeZone": "UTC",
+        "duration": "PT1H",
+        "recurrenceRule": {"frequency": "daily", "count": 3}
+    });
+    let now = "2027-03-01T11:00:00Z";
+    put(c, event(1, 0, "UTC", series), now);
+    add(c, alarm(1, 1, on_day(0, 12, 0)), now);
+    assert!(drain(c, "2027-03-01T23:59:00Z").is_empty());
+    assert_eq!(
+        drain(c, "2027-03-05T00:00:00Z"),
+        ["2027-03-02T12:00Z", "2027-03-03T12:00Z"]
+    );
+}
+
+fn daily_series_at_second_repeated_hour(c: &mut dyn Clock) {
+    let now = "2027-10-30T00:00:00Z";
+    let noun = CalendarEvent {
+        id: eid(1),
+        calendar: CalendarId::from(AnyId::for_test(3)),
+        uid: "dst-second@example.org".to_owned(),
+        sequence: 0,
+        title: "Night watch".to_owned(),
+        when: When::timed(
+            at("2027-10-31T01:30:00Z"),
+            at("2027-10-31T02:00:00Z"),
+            zone(ZURICH),
+        )
+        .unwrap(),
+        location: None,
+        description: None,
+        status: EventStatus::Confirmed,
+        free_busy_status: cal::noun::FreeBusyStatus::Busy,
+        organizer: None,
+        participants: Vec::new(),
+        recurrence_rules: vec![RecurrenceRule {
+            frequency: Frequency::Daily,
+            interval: None,
+            by_day: Vec::new(),
+            by_month_day: Vec::new(),
+            by_month: Vec::new(),
+            count: Some(2),
+            until: None,
+        }],
+    };
+    put(c, EventTimes::from_event(&noun).unwrap(), now);
+    add(c, alarm(1, 1, before(0)), now);
+    assert_eq!(next(c).unwrap(), "2027-10-31T01:30:00.000Z");
+    assert_eq!(
+        drain(c, "2027-11-05T00:00:00Z"),
+        ["2027-10-31T01:30Z", "2027-11-01T01:30Z"]
+    );
+}
+
+fn subsecond_recurring_event_not_truncated(c: &mut dyn Clock) {
+    let now = "2027-03-01T09:00:00.500Z";
+    let noun = CalendarEvent {
+        id: eid(1),
+        calendar: CalendarId::from(AnyId::for_test(3)),
+        uid: "subsecond@example.org".to_owned(),
+        sequence: 0,
+        title: "Pulse".to_owned(),
+        when: When::timed(
+            at("2027-03-01T09:00:00.900Z"),
+            at("2027-03-01T09:00:01.100Z"),
+            caln::Zone::utc(),
+        )
+        .unwrap(),
+        location: None,
+        description: None,
+        status: EventStatus::Confirmed,
+        free_busy_status: cal::noun::FreeBusyStatus::Busy,
+        organizer: None,
+        participants: Vec::new(),
+        recurrence_rules: vec![RecurrenceRule {
+            frequency: Frequency::Daily,
+            interval: None,
+            by_day: Vec::new(),
+            by_month_day: Vec::new(),
+            by_month: Vec::new(),
+            count: Some(2),
+            until: None,
+        }],
+    };
+    put(c, EventTimes::from_event(&noun).unwrap(), now);
+    add(c, alarm(1, 1, before(0)), now);
+    assert_eq!(next(c).unwrap(), "2027-03-01T09:00:00.900Z");
+    assert_eq!(
+        drain(c, "2027-03-03T00:00:00Z"),
+        ["2027-03-01T09:00:00.900Z", "2027-03-02T09:00:00.900Z"]
+    );
+}
+
+fn before_start_clamps_to_year_zero_midnight(c: &mut dyn Clock) {
+    let now = "0000-01-01T00:00:00Z";
+    let noun = CalendarEvent {
+        id: eid(1),
+        calendar: CalendarId::from(AnyId::for_test(3)),
+        uid: "year-zero@example.org".to_owned(),
+        sequence: 0,
+        title: "Epoch".to_owned(),
+        when: When::timed(
+            at("0000-01-01T00:10:00Z"),
+            at("0000-01-01T00:20:00Z"),
+            caln::Zone::utc(),
+        )
+        .unwrap(),
+        location: None,
+        description: None,
+        status: EventStatus::Confirmed,
+        free_busy_status: cal::noun::FreeBusyStatus::Busy,
+        organizer: None,
+        participants: Vec::new(),
+        recurrence_rules: Vec::new(),
+    };
+    put(c, EventTimes::from_event(&noun).unwrap(), now);
+    add(c, alarm(1, 1, before(15)), now);
+    let js = json!({
+        "start": "0000-01-01T00:10:00",
+        "timeZone": "UTC",
+        "duration": "PT10M"
+    });
+    put(c, event(2, 0, "UTC", js), now);
+    add(c, alarm(2, 2, before(15)), now);
+    assert_eq!(next(c).unwrap(), "0000-01-01T00:00:00.000Z");
+    assert_eq!(
+        drain(c, "0000-01-01T00:00:00Z"),
+        ["0000-01-01T00:00Z", "0000-01-01T00:00Z"]
+    );
+}
+
+fn deserialized_event_times_strips_title_and_hides_debug(c: &mut dyn Clock) {
+    let raw = json!({
+        "id": eid(1),
+        "sequence": 0,
+        "time": {
+            "Series": {
+                "floating": ZURICH,
+                "members": {
+                    "start": "2027-03-01T10:00:00",
+                    "timeZone": ZURICH,
+                    "duration": "PT1H",
+                    "title": "Secret Anna",
+                    "description": "Private notes",
+                    "recurrenceOverrides": {
+                        "2027-03-02T10:00:00": {
+                            "start": "2027-03-02T11:00:00",
+                            "title": "Secret Override"
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let ev: EventTimes = serde_json::from_value(raw).expect("deserialize");
+    let dbg = format!("{ev:?}");
+    let ser = serde_json::to_string(&ev).unwrap();
+    for text in [dbg, ser] {
+        assert!(
+            !text.contains("Secret") && !text.contains("Anna") && !text.contains("Private"),
+            "{text}"
+        );
+    }
+    let now = "2027-02-01T00:00:00Z";
+    put(c, ev, now);
+    let mut to_outsider = alarm(1, 1, before(0));
+    to_outsider.to = Some(outsider("anna@example.org"));
+    add(c, to_outsider, now);
+    assert_eq!(
+        c.forget(owner(1), &outsider("anna@example.org")).unwrap(),
+        1
+    );
+}
+
+fn two_owners_payloads_distinct_and_carry_missed(c: &mut dyn Clock) {
+    let now = "2027-02-01T00:00:00Z";
+    for who in [owner(1), owner(2)] {
+        c.put_events(who, &[meeting(1, 0, "2027-03-01T10:00:00")], at(now))
+            .unwrap();
+        c.add_reminders(who, &[alarm(1, 1, before(0))], at(now))
+            .unwrap();
+    }
+    let mut take = ask("2027-03-02T00:00:00Z");
+    take.missed_after = Duration::from_secs(3600);
+    let due = c.take(&take).unwrap().due;
+    assert_eq!(due.len(), 2);
+    assert!(due[0].missed && due[1].missed);
+    assert_ne!(due[0].envelope_id, due[1].envelope_id);
+    assert_ne!(due[0].data(), due[1].data());
+    assert_ne!(due[0].data()["owner"], due[1].data()["owner"]);
+    assert_eq!(due[0].data()["missed"], json!(true));
+    assert_eq!(due[1].data()["missed"], json!(true));
+    let cause = Cause::Outside(External::new("caln", "tick", "1").unwrap());
+    let env0 = due[0]
+        .envelope_with(
+            Actor::rule("cal.n.remind"),
+            cause.clone(),
+            None,
+            at("2027-03-02T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+    let env1 = due[1]
+        .envelope_with(
+            Actor::rule("cal.n.remind"),
+            cause,
+            None,
+            at("2027-03-02T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(env0.id, due[0].envelope_id);
+    assert_eq!(env1.id, due[1].envelope_id);
+    assert_eq!(env0.data, due[0].data());
+    assert_eq!(env1.data, due[1].data());
+    let keys: Vec<_> = due.iter().map(|d| d.key.clone()).collect();
+    assert_eq!(c.confirm(&keys).unwrap(), 2);
+
+    c.put_events(owner(3), &[meeting(1, 0, "2027-03-02T10:00:00")], at(now))
+        .unwrap();
+    c.add_reminders(owner(3), &[alarm(1, 1, before(0))], at(now))
+        .unwrap();
+    let on_time = c.take(&ask("2027-03-02T09:00:00Z")).unwrap().due;
+    assert_eq!(on_time.len(), 1);
+    assert_eq!(on_time[0].data()["missed"], json!(false));
+}
+
+fn lease_starts_after_extending_stale_series(c: &mut dyn Clock) {
+    let start = "2027-01-01T00:00:00Z";
+    put(c, meeting(999, 0, "2026-12-01T10:00:00"), start);
+    add(c, alarm(999, 999, before(0)), start);
+    for i in 1..=80 {
+        let series = json!({
+            "start": "2027-01-01T10:00:00",
+            "timeZone": ZURICH,
+            "duration": "PT1H",
+            "recurrenceRule": {"frequency": "daily"}
+        });
+        put(c, event(i, 0, ZURICH, series), start);
+        add(c, alarm(i, i, before(0)), start);
+    }
+    let ask_at = at("2027-04-01T09:00:00Z");
+    let lease = Duration::from_millis(20);
+    let mut take = ask("2027-04-01T09:00:00Z");
+    take.lease = lease;
+    take.limit = 1;
+    let t0 = std::time::Instant::now();
+    let first = c.take(&take).unwrap().due;
+    let elapsed = t0.elapsed();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].key.reminder, rid(999));
+    assert!(
+        elapsed > lease,
+        "expected extension to exceed lease: {elapsed:?}"
+    );
+
+    let elapsed_ms = i64::try_from(elapsed.as_millis()).unwrap();
+    let mut b_take = take;
+    b_take.now = ask_at.plus_ms(elapsed_ms).unwrap();
+    let b = c.take(&b_take).unwrap().due;
+    assert_ne!(b[0].key, first[0].key, "B took A's lease immediately");
+
+    b_take.now = ask_at.plus_ms(elapsed_ms + 70).unwrap();
+    // drain any other older ones? No, just confirm 999 can be retaken once expired:
+    let mut expired_check = b_take;
+    expired_check.limit = 100;
+    let expired = c.take(&expired_check).unwrap().due;
+    assert!(
+        expired.iter().any(|d| d.key == first[0].key),
+        "A's reminder should be retakeable after shifted lease expires"
+    );
+}
+
+fn leased_overdue_entries_skipped_in_take(c: &mut dyn Clock) {
+    let now = "2027-01-01T00:00:00Z";
+    for chunk in (0..5_000u64).step_by(1_000) {
+        let events: Vec<EventTimes> = (chunk + 1..=chunk + 1_000)
+            .map(|n| meeting(n, 0, "2027-02-01T10:00:00"))
+            .collect();
+        c.put_events(owner(1), &events, at(now)).unwrap();
+        let alarms: Vec<Alarm> = (chunk + 1..=chunk + 1_000)
+            .map(|n| alarm(n, n, before(0)))
+            .collect();
+        c.add_reminders(owner(1), &alarms, at(now)).unwrap();
+    }
+    let later = ask("2027-03-01T00:00:00Z");
+    let mut leased = 0;
+    for _ in 0..10 {
+        let batch = c.take(&later).unwrap();
+        leased += batch.due.len();
+    }
+    assert_eq!(leased, 5_000);
+    // 50 empty takes should stay fast without scanning the 5,000 leased entries
+    let t0 = std::time::Instant::now();
+    for _ in 0..50 {
+        assert!(c.take(&later).unwrap().due.is_empty());
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "50 empty takes took {elapsed:?}"
+    );
+    // one new unleased overdue entry is returned immediately
+    put(c, meeting(9_999, 0, "2027-02-01T10:00:00"), now);
+    add(c, alarm(9_999, 9_999, before(0)), now);
+    let got = c.take(&later).unwrap().due;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].key.reminder, rid(9_999));
+}
+
+/// The definition the file gives for its zone differs from the zone from 2029 on, so the series cannot be placed
+/// from there. It is said, tried again later, and does not wake the clock again and again.
+fn a_series_that_cannot_be_placed_does_not_keep_the_clock_awake(c: &mut dyn Clock) {
+    let start = "2027-01-01T00:00:00Z";
+    let mut series = json!({
+        "start": "2027-01-01T10:00:00",
+        "timeZone": "Etc/UTC",
+        "duration": "PT1H",
+        "recurrenceRule": {"frequency": "daily"},
+    });
+    series[calz::ZONE_CHECK] = json!([{"name": "Etc/UTC", "zone": "Etc/UTC", "observances": json!([
+        {"start": "1970-01-01T00:00:00", "from": 0, "to": 0},
+        {"start": "2029-01-01T00:00:00", "from": 0, "to": 3600},
+    ]).to_string()}]);
+    put(c, event(1, 0, "Etc/UTC", series), start);
+    add(c, alarm(1, 1, before(0)), start);
+    let resume = "2029-06-10T12:00:00Z";
+    let batch = c.take(&ask(resume)).unwrap();
+    assert!(batch.unplaced.contains(&(owner(1), rid(1))));
+    let keys: Vec<_> = batch.due.iter().map(|d| d.key.clone()).collect();
+    c.confirm(&keys).unwrap();
+    for _ in 0..200 {
+        let more = c.take(&ask(resume)).unwrap();
+        if more.due.is_empty() {
+            break;
+        }
+        let keys: Vec<_> = more.due.iter().map(|d| d.key.clone()).collect();
+        c.confirm(&keys).unwrap();
+    }
+    let wake = next(c).expect("it is tried again");
+    assert!(
+        wake.as_str() > "2029-06-10T12:00:00.000Z",
+        "awake again at {wake}"
+    );
 }

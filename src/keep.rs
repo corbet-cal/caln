@@ -2,7 +2,9 @@
 //! makes each call here one transaction under the owner's lock.
 
 use crate::plan::{self, DONE, HORIZON, SLACK, plan};
-use crate::{Alarm, Due, DueKey, EventTimes, Instant, Owner, Party, ReminderId, Take, Time};
+use crate::{
+    Alarm, Due, DueKey, EnvelopeId, EventTimes, Instant, Owner, Party, ReminderId, Take, Time,
+};
 use crate::{Refusal, Result};
 use cal::id::{MailboxId, PersonId};
 use std::collections::{BTreeSet, HashMap};
@@ -35,8 +37,16 @@ pub(crate) trait Rows {
     fn open(&mut self, owner: &str, reminder: &str) -> Result<Vec<(String, i64)>>;
     /// Nothing happens if the entry is there, confirmed or leased.
     fn insert(&mut self, owner: &str, reminder: &str, occurrence: &str, at: i64) -> Result<()>;
-    /// Removes an entry that is not confirmed.
-    fn delete(&mut self, owner: &str, reminder: &str, occurrence: &str, at: i64) -> Result<()>;
+    /// Removes an entry that is not confirmed. Active leases are deactivated
+    /// rather than deleted so a move back before expiry preserves them.
+    fn delete(
+        &mut self,
+        owner: &str,
+        reminder: &str,
+        occurrence: &str,
+        at: i64,
+        now: i64,
+    ) -> Result<()>;
     fn delete_all(&mut self, owner: &str, reminder: &str) -> Result<()>;
 }
 
@@ -85,6 +95,7 @@ pub(crate) fn due(
     occurrence: String,
     at: i64,
     alarm: Alarm,
+    envelope_id: EnvelopeId,
 ) -> Result<Due> {
     Ok(Due {
         missed: take.now.unix_ms().saturating_sub(at) > millis(take.missed_after),
@@ -95,10 +106,38 @@ pub(crate) fn due(
             at: Instant::from_unix_ms(at)?,
         },
         event: alarm.event,
+        envelope_id,
         to: alarm.to,
         rule: alarm.rule,
         about: alarm.about,
     })
+}
+
+/// When a series that could not be placed is tried again.
+const RETRY: i64 = 60 * 60 * 1000;
+
+fn is_cancelled(event: &EventTimes) -> bool {
+    match event.time() {
+        Time::Single { cancelled, .. } => *cancelled,
+        Time::Series { members, .. } => {
+            members.get("status").and_then(serde_json::Value::as_str) == Some("cancelled")
+        }
+    }
+}
+
+/// Up to where a series is written out now. One that could not be placed to the end is tried again after a
+/// while and not at once: marked as due in the past, it would keep the clock awake and hold up the others.
+fn next_expanded_to(found: &plan::Plan, current: i64, to: i64, now: i64) -> i64 {
+    if found.stopped_early {
+        let written = found.items.iter().map(|(i, _)| i.at.saturating_add(1));
+        written
+            .fold(current, i64::max)
+            .max(now.saturating_add(RETRY))
+    } else if found.done {
+        DONE
+    } else {
+        to
+    }
 }
 
 /// Whether the clock can work with an event at all, so that it is refused when
@@ -146,7 +185,7 @@ pub(crate) fn extend(rows: &mut impl Rows, owner: &str, id: &str, now: i64) -> R
     for (item, _) in &found.items {
         rows.insert(owner, id, &item.occurrence, item.at)?;
     }
-    row.expanded_to = if found.done { DONE } else { to };
+    row.expanded_to = next_expanded_to(&found, row.expanded_to, to, now);
     rows.save_reminder(owner, id, &row)?;
     Ok(found.unplaced)
 }
@@ -181,17 +220,17 @@ fn replan(
         .collect();
     for (occurrence, at) in &open {
         if !holds.contains(&(occurrence.as_str(), *at)) {
-            rows.delete(owner, id, occurrence, *at)?;
+            rows.delete(owner, id, occurrence, *at, now)?;
         }
     }
     for (item, end) in &found.items {
         // Of a series, what is over is not brought up again; a single event is
         // reported however late.
-        if !found.recurring || item.at >= now || *end >= now {
+        if !found.recurring || *end >= now {
             rows.insert(owner, id, &item.occurrence, item.at)?;
         }
     }
-    row.expanded_to = if found.done { DONE } else { to };
+    row.expanded_to = next_expanded_to(&found, row.expanded_to, to, now);
     rows.save_reminder(owner, id, &row)
 }
 
@@ -211,7 +250,10 @@ pub(crate) fn put_events(
             let Some(body) = old.body else {
                 continue;
             };
-            if event.sequence < old.sequence || *event == body {
+            if event.sequence < old.sequence
+                || *event == body
+                || (event.sequence == old.sequence && is_cancelled(&body))
+            {
                 continue;
             }
         }
@@ -276,12 +318,15 @@ pub(crate) fn add_reminders(
 }
 
 pub(crate) fn remove_reminder(rows: &mut impl Rows, owner: &str, id: &str) -> Result<()> {
-    if let Some(mut row) = rows.reminder(owner, id)? {
-        row.alarm = None;
-        row.expanded_to = DONE;
-        rows.save_reminder(owner, id, &row)?;
-        rows.delete_all(owner, id)?;
-    }
+    let mut row = rows.reminder(owner, id)?.unwrap_or(ReminderRow {
+        event: String::new(),
+        alarm: None,
+        expanded_to: DONE,
+    });
+    row.alarm = None;
+    row.expanded_to = DONE;
+    rows.save_reminder(owner, id, &row)?;
+    rows.delete_all(owner, id)?;
     Ok(())
 }
 

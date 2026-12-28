@@ -2,7 +2,9 @@
 
 use crate::keep::{self, EventRow, ReminderRow, Rows, owner_text, party_text};
 use crate::plan::DONE;
-use crate::{Alarm, Batch, CalendarEventId, Clock, DueKey, EventTimes, Instant, Owner, Party};
+use crate::{
+    Alarm, Batch, CalendarEventId, Clock, DueKey, EnvelopeId, EventTimes, Instant, Owner, Party,
+};
 use crate::{ReminderId, Result, Take};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,8 +12,10 @@ type Key = (String, String);
 
 #[derive(Clone, Copy)]
 struct State {
-    lease_until: i64,
+    lease_until: Option<i64>,
     confirmed: bool,
+    active: bool,
+    envelope_id: EnvelopeId,
 }
 
 /// Rows and, beside them, one ordered set per question the store answers.
@@ -25,10 +29,10 @@ pub struct Memory {
     stale: BTreeSet<(i64, String, String)>,
     /// (owner, reminder, occurrence, at)
     entries: BTreeMap<(String, String, String, i64), State>,
-    /// (at, owner, reminder, occurrence) of unconfirmed entries
+    /// (at, owner, reminder, occurrence) of active, unconfirmed, unleased entries
     queue: BTreeSet<(i64, String, String, String)>,
-    /// (the later of at and lease, then the entry) of unconfirmed entries
-    wake: BTreeSet<(i64, String, String, String, i64)>,
+    /// (lease_until, at, owner, reminder, occurrence) of active, unconfirmed, leased entries
+    leased: BTreeSet<(i64, i64, String, String, String)>,
 }
 
 fn key(a: &str, b: &str) -> Key {
@@ -36,6 +40,32 @@ fn key(a: &str, b: &str) -> Key {
 }
 
 impl Memory {
+    fn unindex_entry(
+        &mut self,
+        owner: &str,
+        reminder: &str,
+        occurrence: &str,
+        at: i64,
+        state: State,
+    ) {
+        if let Some(until) = state.lease_until {
+            self.leased.remove(&(
+                until,
+                at,
+                owner.to_owned(),
+                reminder.to_owned(),
+                occurrence.to_owned(),
+            ));
+        } else {
+            self.queue.remove(&(
+                at,
+                owner.to_owned(),
+                reminder.to_owned(),
+                occurrence.to_owned(),
+            ));
+        }
+    }
+
     fn drop_entry(&mut self, owner: &str, reminder: &str, occurrence: &str, at: i64) {
         let k = (
             owner.to_owned(),
@@ -44,11 +74,7 @@ impl Memory {
             at,
         );
         if let Some(state) = self.entries.remove(&k) {
-            let (owner, reminder, occurrence, at) = k;
-            self.queue
-                .remove(&(at, owner.clone(), reminder.clone(), occurrence.clone()));
-            let woken = at.max(state.lease_until);
-            self.wake.remove(&(woken, owner, reminder, occurrence, at));
+            self.unindex_entry(owner, reminder, occurrence, at, state);
         }
     }
 
@@ -131,28 +157,69 @@ impl Rows for Memory {
         Ok(self
             .entries_of(owner, reminder)
             .into_iter()
-            .filter(|(.., state)| !state.confirmed)
+            .filter(|(.., state)| state.active && !state.confirmed)
             .map(|(occurrence, at, _)| (occurrence, at))
             .collect())
     }
 
     fn insert(&mut self, owner: &str, reminder: &str, occurrence: &str, at: i64) -> Result<()> {
         let (o, r, c) = (owner.to_owned(), reminder.to_owned(), occurrence.to_owned());
-        self.entries
-            .entry((o.clone(), r.clone(), c.clone(), at))
-            .or_insert_with(|| {
-                self.queue.insert((at, o.clone(), r.clone(), c.clone()));
-                self.wake.insert((at, o, r, c, at));
-                State {
-                    lease_until: i64::MIN,
-                    confirmed: false,
+        let k = (o.clone(), r.clone(), c.clone(), at);
+        if let Some(state) = self.entries.get_mut(&k) {
+            if !state.confirmed && !state.active {
+                state.active = true;
+                if let Some(until) = state.lease_until {
+                    self.leased.insert((until, at, o, r, c));
+                } else {
+                    self.queue.insert((at, o, r, c));
                 }
-            });
+            }
+            return Ok(());
+        }
+        let envelope_id = EnvelopeId::mint()?;
+        self.queue.insert((at, o, r, c));
+        self.entries.insert(
+            k,
+            State {
+                lease_until: None,
+                confirmed: false,
+                active: true,
+                envelope_id,
+            },
+        );
         Ok(())
     }
 
-    fn delete(&mut self, owner: &str, reminder: &str, occurrence: &str, at: i64) -> Result<()> {
-        self.drop_entry(owner, reminder, occurrence, at);
+    fn delete(
+        &mut self,
+        owner: &str,
+        reminder: &str,
+        occurrence: &str,
+        at: i64,
+        now: i64,
+    ) -> Result<()> {
+        let k = (
+            owner.to_owned(),
+            reminder.to_owned(),
+            occurrence.to_owned(),
+            at,
+        );
+        let Some(state) = self.entries.get(&k).copied() else {
+            return Ok(());
+        };
+        if state.confirmed {
+            return Ok(());
+        }
+        if state.active {
+            self.unindex_entry(owner, reminder, occurrence, at, state);
+        }
+        if state.lease_until.is_some_and(|u| u > now) {
+            if let Some(s) = self.entries.get_mut(&k) {
+                s.active = false;
+            }
+        } else {
+            self.entries.remove(&k);
+        }
         Ok(())
     }
 
@@ -188,30 +255,58 @@ impl Clock for Memory {
     fn take(&mut self, take: &Take) -> Result<Batch> {
         keep::check_take(take)?;
         let now = take.now.unix_ms();
+        let started = std::time::Instant::now();
+        let mut extended = false;
+        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
         let mut batch = Batch::default();
         // Series are written out first, so that the oldest really is first.
-        while let Some((to, owner, id)) = self.stale.first().cloned() {
-            if to > now {
-                break;
-            }
+        while let Some((to, owner, id)) = self
+            .stale
+            .iter()
+            .take_while(|(to, ..)| *to <= now)
+            .find(|(_, o, r)| !visited.contains(&(o.clone(), r.clone())))
+            .cloned()
+        {
+            let _ = to;
+            visited.insert((owner.clone(), id.clone()));
+            extended = true;
             if keep::extend(self, &owner, &id, now)? {
                 let reminder = ReminderId::parse(&id)?;
                 batch.unplaced.push((keep::owner_of(&owner)?, reminder));
+            }
+        }
+        let shifted = if extended {
+            now.saturating_add(keep::millis(started.elapsed()))
+        } else {
+            now
+        };
+        let until = shifted.saturating_add(keep::millis(take.lease));
+        // Return expired leases to the unleased queue before taking.
+        while let Some(first) = self.leased.first().cloned() {
+            if first.0 > now {
+                break;
+            }
+            self.leased.pop_first();
+            let (_, at, owner, reminder, occurrence) = first;
+            let k = (owner.clone(), reminder.clone(), occurrence.clone(), at);
+            if let Some(state) = self.entries.get_mut(&k)
+                && state.active
+                && !state.confirmed
+            {
+                state.lease_until = None;
+                self.queue.insert((at, owner, reminder, occurrence));
             }
         }
         let free: Vec<_> = self
             .queue
             .iter()
             .take_while(|(at, ..)| *at <= now)
-            .filter(|(at, o, r, c)| {
-                let k = (o.clone(), r.clone(), c.clone(), *at);
-                self.entries.get(&k).is_some_and(|s| s.lease_until <= now)
-            })
             .take(take.limit as usize)
             .cloned()
             .collect();
-        let until = now.saturating_add(keep::millis(take.lease));
-        for (at, owner, reminder, occurrence) in free {
+        for item in free {
+            self.queue.remove(&item);
+            let (at, owner, reminder, occurrence) = item;
             let alarm = self
                 .reminders
                 .get(&key(&owner, &reminder))
@@ -219,17 +314,35 @@ impl Clock for Memory {
                 .ok_or_else(keep::damaged)?;
             let k = (owner.clone(), reminder.clone(), occurrence.clone(), at);
             let state = self.entries.get_mut(&k).ok_or_else(keep::damaged)?;
-            let before = at.max(state.lease_until);
-            state.lease_until = until;
-            let (o, r, c) = (owner.clone(), reminder, occurrence.clone());
-            self.wake
-                .remove(&(before, o.clone(), r.clone(), c.clone(), at));
-            self.wake.insert((at.max(until), o, r, c, at));
+            state.lease_until = Some(until);
+            let envelope_id = state.envelope_id;
+            self.leased
+                .insert((until, at, owner.clone(), reminder, occurrence.clone()));
             batch
                 .due
-                .push(keep::due(take, &owner, occurrence, at, alarm)?);
+                .push(keep::due(take, &owner, occurrence, at, alarm, envelope_id)?);
         }
         Ok(batch)
+    }
+
+    fn still_due(&mut self, key: &DueKey) -> Result<bool> {
+        let owner = owner_text(key.owner);
+        let reminder = key.reminder.to_string();
+        let entry = (
+            owner.clone(),
+            reminder.clone(),
+            key.occurrence.clone(),
+            key.at.unix_ms(),
+        );
+        let active_entry = self
+            .entries
+            .get(&entry)
+            .is_some_and(|s| s.active && !s.confirmed);
+        let active_reminder = self
+            .reminders
+            .get(&(owner, reminder))
+            .is_some_and(|r| r.alarm.is_some());
+        Ok(active_entry && active_reminder)
     }
 
     fn confirm(&mut self, keys: &[DueKey]) -> Result<u64> {
@@ -240,14 +353,12 @@ impl Clock for Memory {
             let at = k.at.unix_ms();
             let entry = (owner.clone(), reminder.clone(), k.occurrence.clone(), at);
             if let Some(state) = self.entries.get_mut(&entry)
+                && state.active
                 && !state.confirmed
             {
+                let old = *state;
                 state.confirmed = true;
-                let woken = at.max(state.lease_until);
-                self.queue
-                    .remove(&(at, owner.clone(), reminder.clone(), k.occurrence.clone()));
-                self.wake
-                    .remove(&(woken, owner, reminder, k.occurrence.clone(), at));
+                self.unindex_entry(&owner, &reminder, &k.occurrence, at, old);
                 settled += 1;
             }
         }
@@ -255,9 +366,10 @@ impl Clock for Memory {
     }
 
     fn next_wake(&mut self) -> Result<Option<Instant>> {
-        let entry = self.wake.first().map(|w| w.0);
+        let queued = self.queue.first().map(|e| e.0);
+        let leased = self.leased.first().map(|e| e.0);
         let series = self.stale.first().map(|s| s.0);
-        let next = entry.into_iter().chain(series).min();
+        let next = queued.into_iter().chain(leased).chain(series).min();
         next.map(Instant::from_unix_ms).transpose()
     }
 }

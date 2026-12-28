@@ -63,6 +63,7 @@ assert_eq!(batch.due.len(), 1);
 | `remove_reminder` | removes one reminder |
 | `forget` | removes the reminders to one party |
 | `take` | what is due up to `now`, oldest planned time first, leased to the caller |
+| `still_due` | checks whether a leased report is still valid to send |
 | `confirm` | settles reports by their keys |
 | `next_wake` | when `take` has something to do again |
 

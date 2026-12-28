@@ -5,9 +5,13 @@
 //! those another worker holds.
 
 use crate::keep::{self, EventRow, ReminderRow, Rows, owner_text, party_text};
-use crate::{Alarm, Batch, CalendarEventId, Clock, DueKey, EventTimes, Instant, Owner, Party};
+use crate::{
+    Alarm, Batch, CalendarEventId, Clock, DueKey, EnvelopeId, EventTimes, Instant, Owner, Party,
+};
 use crate::{Refusal, ReminderId, Result, Take};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use tokio::runtime::Runtime;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::types::ToSql;
@@ -31,12 +35,13 @@ CREATE INDEX IF NOT EXISTS reminder_stale ON {s}.reminder (expanded_to)
     WHERE expanded_to < 9223372036854775807;
 CREATE TABLE IF NOT EXISTS {s}.entry (
     owner text COLLATE "C", reminder text COLLATE "C", occurrence text COLLATE "C", at bigint,
-    lease_until bigint NOT NULL, confirmed boolean NOT NULL,
+    lease_until bigint, confirmed boolean NOT NULL, active boolean NOT NULL,
+    envelope_id text COLLATE "C" NOT NULL,
     PRIMARY KEY (owner, reminder, occurrence, at));
 CREATE INDEX IF NOT EXISTS entry_queue ON {s}.entry (at, owner, reminder, occurrence)
-    WHERE NOT confirmed;
-CREATE INDEX IF NOT EXISTS entry_wake ON {s}.entry ((GREATEST(at, lease_until)))
-    WHERE NOT confirmed;
+    WHERE active AND NOT confirmed AND lease_until IS NULL;
+CREATE INDEX IF NOT EXISTS entry_leased ON {s}.entry (lease_until, at, owner, reminder, occurrence)
+    WHERE active AND NOT confirmed AND lease_until IS NOT NULL;
 "#;
 
 /// Every statement, prepared once. In the order of [`SQL`].
@@ -52,14 +57,16 @@ enum Q {
     Open,
     Insert,
     Delete,
+    Deactivate,
     DeleteAll,
     Stale,
     Claim,
+    StillDue,
     Confirm,
     Wake,
 }
 
-const SQL: [&str; 15] = [
+const SQL: [&str; 17] = [
     "INSERT INTO {s}.owner_lock VALUES ($1) \
      ON CONFLICT (owner) DO UPDATE SET owner = EXCLUDED.owner",
     "SELECT sequence, body FROM {s}.event WHERE owner = $1 AND id = $2",
@@ -72,34 +79,58 @@ const SQL: [&str; 15] = [
      WHERE owner = $1 AND event = $2 AND body IS NOT NULL ORDER BY id",
     "SELECT id FROM {s}.reminder WHERE owner = $1 AND party = $2 ORDER BY id",
     "SELECT occurrence, at FROM {s}.entry \
-     WHERE owner = $1 AND reminder = $2 AND NOT confirmed",
-    "INSERT INTO {s}.entry VALUES ($1, $2, $3, $4, -9223372036854775808, false) \
-     ON CONFLICT DO NOTHING",
+     WHERE owner = $1 AND reminder = $2 AND active AND NOT confirmed",
+    "INSERT INTO {s}.entry VALUES ($1, $2, $3, $4, NULL, false, true, $5) \
+     ON CONFLICT (owner, reminder, occurrence, at) DO UPDATE SET active = true \
+     WHERE NOT {s}.entry.confirmed",
     "DELETE FROM {s}.entry \
-     WHERE owner = $1 AND reminder = $2 AND occurrence = $3 AND at = $4 AND NOT confirmed",
+     WHERE owner = $1 AND reminder = $2 AND occurrence = $3 AND at = $4 \
+       AND NOT confirmed AND (lease_until IS NULL OR lease_until <= $5)",
+    "UPDATE {s}.entry SET active = false \
+     WHERE owner = $1 AND reminder = $2 AND occurrence = $3 AND at = $4 \
+       AND active AND NOT confirmed",
     "DELETE FROM {s}.entry WHERE owner = $1 AND reminder = $2",
     "SELECT owner, id FROM {s}.reminder \
      WHERE expanded_to <= $1 AND expanded_to < 9223372036854775807 \
      ORDER BY expanded_to LIMIT 500",
-    "WITH free AS MATERIALIZED ( \
+    "WITH unleased AS MATERIALIZED ( \
          SELECT owner, reminder, occurrence, at FROM {s}.entry \
-         WHERE NOT confirmed AND at <= $1 AND lease_until <= $1 \
+         WHERE active AND NOT confirmed AND at <= $1 AND lease_until IS NULL \
          ORDER BY at, owner, reminder, occurrence LIMIT $2 FOR UPDATE SKIP LOCKED), \
+     expired AS MATERIALIZED ( \
+         SELECT owner, reminder, occurrence, at FROM {s}.entry \
+         WHERE active AND NOT confirmed AND lease_until <= $1 AND at <= $1 \
+         ORDER BY lease_until, at, owner, reminder, occurrence LIMIT $2 FOR UPDATE SKIP LOCKED), \
+     free AS MATERIALIZED ( \
+         SELECT owner, reminder, occurrence, at FROM ( \
+             SELECT * FROM unleased \
+             UNION ALL \
+             SELECT * FROM expired \
+         ) u \
+         ORDER BY at, owner, reminder, occurrence LIMIT $2), \
      mine AS ( \
          UPDATE {s}.entry e SET lease_until = $3 FROM free f \
          WHERE e.owner = f.owner AND e.reminder = f.reminder \
            AND e.occurrence = f.occurrence AND e.at = f.at \
-         RETURNING e.owner, e.reminder, e.occurrence, e.at) \
-     SELECT m.owner, m.occurrence, m.at, r.body FROM mine m \
+         RETURNING e.owner, e.reminder, e.occurrence, e.at, e.envelope_id) \
+     SELECT m.owner, m.occurrence, m.at, r.body, m.envelope_id FROM mine m \
      JOIN {s}.reminder r ON r.owner = m.owner AND r.id = m.reminder \
      ORDER BY m.at, m.owner, m.reminder, m.occurrence",
+    "SELECT 1 FROM {s}.entry e \
+     JOIN {s}.reminder r ON r.owner = e.owner AND r.id = e.reminder \
+     WHERE e.owner = $1 AND e.reminder = $2 AND e.occurrence = $3 AND e.at = $4 \
+       AND e.active AND NOT e.confirmed AND r.body IS NOT NULL",
     "UPDATE {s}.entry e SET confirmed = true \
      FROM unnest($2::text[], $3::text[], $4::bigint[]) AS k (reminder, occurrence, at) \
      WHERE e.owner = $1 AND e.reminder = k.reminder AND e.occurrence = k.occurrence \
-       AND e.at = k.at AND NOT e.confirmed",
+       AND e.at = k.at AND e.active AND NOT e.confirmed",
     "SELECT LEAST( \
-         (SELECT min(GREATEST(at, lease_until)) FROM {s}.entry WHERE NOT confirmed), \
-         (SELECT min(expanded_to) FROM {s}.reminder WHERE expanded_to < 9223372036854775807))",
+         (SELECT min(at) FROM {s}.entry \
+          WHERE active AND NOT confirmed AND lease_until IS NULL), \
+         (SELECT min(lease_until) FROM {s}.entry \
+          WHERE active AND NOT confirmed AND lease_until IS NOT NULL), \
+         (SELECT min(expanded_to) FROM {s}.reminder \
+          WHERE expanded_to < 9223372036854775807))",
 ];
 
 /// The message of the database can quote data, so it is not passed on.
@@ -107,8 +138,40 @@ fn failed(_: tokio_postgres::Error) -> Refusal {
     Refusal::unavailable("database operation failed")
 }
 
+fn disconnected() -> Refusal {
+    Refusal::unavailable("database worker stopped")
+}
+
+enum Cmd {
+    PutEvents(Owner, Vec<EventTimes>, Instant, mpsc::Sender<Result<()>>),
+    RemoveEvent(Owner, CalendarEventId, mpsc::Sender<Result<()>>),
+    AddReminders(Owner, Vec<Alarm>, Instant, mpsc::Sender<Result<()>>),
+    RemoveReminder(Owner, ReminderId, mpsc::Sender<Result<()>>),
+    Forget(Owner, Party, mpsc::Sender<Result<u64>>),
+    Take(Take, mpsc::Sender<Result<Batch>>),
+    StillDue(DueKey, mpsc::Sender<Result<bool>>),
+    Confirm(Vec<DueKey>, mpsc::Sender<Result<u64>>),
+    NextWake(mpsc::Sender<Result<Option<Instant>>>),
+}
+
 /// A clock on one connection. Several may work on the same schema at once.
+/// Runs its Tokio runtime on a dedicated thread so callers inside an existing
+/// Tokio runtime never panic.
 pub struct Pg {
+    tx: Option<mpsc::Sender<Cmd>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Pg {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct PgInner {
     client: Client,
     statements: Vec<Statement>,
     // last, so that the connection's task outlives the client
@@ -210,12 +273,26 @@ impl Rows for Tx<'_> {
     }
 
     fn insert(&mut self, owner: &str, reminder: &str, occurrence: &str, at: i64) -> Result<()> {
-        self.run(Q::Insert, &[&owner, &reminder, &occurrence, &at])?;
+        let envelope_id = EnvelopeId::mint()?.to_string();
+        self.run(
+            Q::Insert,
+            &[&owner, &reminder, &occurrence, &at, &envelope_id],
+        )?;
         Ok(())
     }
 
-    fn delete(&mut self, owner: &str, reminder: &str, occurrence: &str, at: i64) -> Result<()> {
-        self.run(Q::Delete, &[&owner, &reminder, &occurrence, &at])?;
+    fn delete(
+        &mut self,
+        owner: &str,
+        reminder: &str,
+        occurrence: &str,
+        at: i64,
+        now: i64,
+    ) -> Result<()> {
+        let deleted = self.run(Q::Delete, &[&owner, &reminder, &occurrence, &at, &now])?;
+        if deleted == 0 {
+            self.run(Q::Deactivate, &[&owner, &reminder, &occurrence, &at])?;
+        }
         Ok(())
     }
 
@@ -225,26 +302,9 @@ impl Rows for Tx<'_> {
     }
 }
 
-impl Pg {
-    /// Connects and makes the tables in `schema` if they are missing. The
-    /// connection is not encrypted; a string that demands TLS is refused.
-    pub fn connect(conninfo: &str, schema: &str) -> Result<Self> {
-        let name = schema.as_bytes();
-        let plain = |c: &u8| c.is_ascii_lowercase() || *c == b'_';
-        if !(1..=63).contains(&name.len())
-            || !plain(&name[0])
-            || !name.iter().all(|c| plain(c) || c.is_ascii_digit())
-        {
-            return Err(Refusal::invalid("schema name: 1 to 63 of a-z, 0-9, _"));
-        }
-        let config: tokio_postgres::Config = conninfo
-            .parse()
-            .map_err(|_| Refusal::invalid("invalid database connection address"))?;
-        if !matches!(config.get_ssl_mode(), SslMode::Disable | SslMode::Prefer) {
-            return Err(Refusal::invalid("TLS is not configured on this connection"));
-        }
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+impl PgInner {
+    fn connect(config: tokio_postgres::Config, schema: String) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()
@@ -261,7 +321,7 @@ impl Pg {
                 .map_err(failed)?;
             // Only when missing: creating an index locks its table even when it
             // is there, which would stall the writers of a running clock.
-            let last = format!("{schema}.entry_wake");
+            let last = format!("{schema}.entry_leased");
             let made: bool = tx
                 .query_one("SELECT to_regclass($1::text) IS NOT NULL", &[&last])
                 .await
@@ -269,19 +329,19 @@ impl Pg {
                 .get(0);
             if !made {
                 let tables = format!("CREATE SCHEMA IF NOT EXISTS {{s}};{TABLES}");
-                tx.batch_execute(&tables.replace("{s}", schema))
+                tx.batch_execute(&tables.replace("{s}", &schema))
                     .await
                     .map_err(failed)?;
             }
             tx.commit().await.map_err(failed)?;
             let mut statements = Vec::with_capacity(SQL.len());
             for sql in SQL {
-                let sql = sql.replace("{s}", schema);
+                let sql = sql.replace("{s}", &schema);
                 statements.push(client.prepare(&sql).await.map_err(failed)?);
             }
             Ok::<_, Refusal>((client, statements))
         })?;
-        Ok(Pg {
+        Ok(PgInner {
             client,
             statements,
             rt,
@@ -311,18 +371,26 @@ impl Pg {
     }
 
     /// Writes out every series that is used up, a transaction per owner.
-    fn extend_all(&mut self, now: i64, batch: &mut Batch) -> Result<()> {
+    /// Returns whether any reminder was extended.
+    fn extend_all(&mut self, now: i64, batch: &mut Batch) -> Result<bool> {
+        let mut extended = false;
+        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
         loop {
             let tx = self.begin()?;
             let found = tx.rows(Q::Stale, &[&now])?;
             tx.commit()?;
-            if found.is_empty() {
-                return Ok(());
-            }
             let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for row in found {
-                by_owner.entry(row.get(0)).or_default().push(row.get(1));
+                let owner: String = row.get(0);
+                let id: String = row.get(1);
+                if visited.insert((owner.clone(), id.clone())) {
+                    by_owner.entry(owner).or_default().push(id);
+                }
             }
+            if by_owner.is_empty() {
+                return Ok(extended);
+            }
+            extended = true;
             for (owner, ids) in by_owner {
                 let unplaced = self.locked(&owner, |tx| {
                     let mut unplaced = Vec::new();
@@ -340,51 +408,47 @@ impl Pg {
             }
         }
     }
-}
-
-impl Clock for Pg {
-    fn put_events(&mut self, owner: Owner, events: &[EventTimes], now: Instant) -> Result<()> {
-        let owner = owner_text(owner);
-        self.locked(&owner, |tx| keep::put_events(tx, &owner, events, now))
-    }
-
-    fn remove_event(&mut self, owner: Owner, event: CalendarEventId) -> Result<()> {
-        let (owner, id) = (owner_text(owner), event.to_string());
-        self.locked(&owner, |tx| keep::remove_event(tx, &owner, &id))
-    }
-
-    fn add_reminders(&mut self, owner: Owner, alarms: &[Alarm], now: Instant) -> Result<()> {
-        let owner = owner_text(owner);
-        self.locked(&owner, |tx| keep::add_reminders(tx, &owner, alarms, now))
-    }
-
-    fn remove_reminder(&mut self, owner: Owner, reminder: ReminderId) -> Result<()> {
-        let (owner, id) = (owner_text(owner), reminder.to_string());
-        self.locked(&owner, |tx| keep::remove_reminder(tx, &owner, &id))
-    }
-
-    fn forget(&mut self, owner: Owner, party: &Party) -> Result<u64> {
-        let owner = owner_text(owner);
-        self.locked(&owner, |tx| keep::forget(tx, &owner, party))
-    }
 
     fn take(&mut self, take: &Take) -> Result<Batch> {
         keep::check_take(take)?;
         let now = take.now.unix_ms();
+        let started = std::time::Instant::now();
         let mut batch = Batch::default();
-        self.extend_all(now, &mut batch)?;
-        let until = now.saturating_add(keep::millis(take.lease));
+        let extended = self.extend_all(now, &mut batch)?;
+        let shifted = if extended {
+            now.saturating_add(keep::millis(started.elapsed()))
+        } else {
+            now
+        };
+        let until = shifted.saturating_add(keep::millis(take.lease));
         let tx = self.begin()?;
         let limit = i64::from(take.limit);
         for row in tx.rows(Q::Claim, &[&now, &limit, &until])? {
             let alarm: Alarm = read(row.get(3))?.ok_or_else(keep::damaged)?;
             let owner: String = row.get(0);
-            batch
-                .due
-                .push(keep::due(take, &owner, row.get(1), row.get(2), alarm)?);
+            let envelope_id = EnvelopeId::parse(row.get::<_, &str>(4))?;
+            batch.due.push(keep::due(
+                take,
+                &owner,
+                row.get(1),
+                row.get(2),
+                alarm,
+                envelope_id,
+            )?);
         }
         tx.commit()?;
         Ok(batch)
+    }
+
+    fn still_due(&mut self, key: &DueKey) -> Result<bool> {
+        let owner = owner_text(key.owner);
+        let reminder = key.reminder.to_string();
+        let at = key.at.unix_ms();
+        self.locked(&owner, |tx| {
+            Ok(!tx
+                .rows(Q::StillDue, &[&owner, &reminder, &key.occurrence, &at])?
+                .is_empty())
+        })
     }
 
     fn confirm(&mut self, keys: &[DueKey]) -> Result<u64> {
@@ -413,5 +477,151 @@ impl Clock for Pg {
             .and_then(|r| r.get::<_, Option<i64>>(0));
         tx.commit()?;
         next.map(Instant::from_unix_ms).transpose()
+    }
+}
+
+impl Pg {
+    /// Connects and makes the tables in `schema` if they are missing. The
+    /// connection is not encrypted; a string that demands TLS is refused.
+    pub fn connect(conninfo: &str, schema: &str) -> Result<Self> {
+        let name = schema.as_bytes();
+        let plain = |c: &u8| c.is_ascii_lowercase() || *c == b'_';
+        if !(1..=63).contains(&name.len())
+            || !plain(&name[0])
+            || !name.iter().all(|c| plain(c) || c.is_ascii_digit())
+        {
+            return Err(Refusal::invalid("schema name: 1 to 63 of a-z, 0-9, _"));
+        }
+        let config: tokio_postgres::Config = conninfo
+            .parse()
+            .map_err(|_| Refusal::invalid("invalid database connection address"))?;
+        if !matches!(config.get_ssl_mode(), SslMode::Disable | SslMode::Prefer) {
+            return Err(Refusal::invalid("TLS is not configured on this connection"));
+        }
+        let schema = schema.to_owned();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let thread = std::thread::Builder::new()
+            .name("caln-pg".to_owned())
+            .spawn(move || {
+                let mut inner = match PgInner::connect(config, schema) {
+                    Ok(inner) => {
+                        let _ = ready_tx.send(Ok(()));
+                        inner
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        Cmd::PutEvents(owner, events, now, reply) => {
+                            let o = owner_text(owner);
+                            let res = inner.locked(&o, |tx| keep::put_events(tx, &o, &events, now));
+                            let _ = reply.send(res);
+                        }
+                        Cmd::RemoveEvent(owner, event, reply) => {
+                            let (o, id) = (owner_text(owner), event.to_string());
+                            let res = inner.locked(&o, |tx| keep::remove_event(tx, &o, &id));
+                            let _ = reply.send(res);
+                        }
+                        Cmd::AddReminders(owner, alarms, now, reply) => {
+                            let o = owner_text(owner);
+                            let res =
+                                inner.locked(&o, |tx| keep::add_reminders(tx, &o, &alarms, now));
+                            let _ = reply.send(res);
+                        }
+                        Cmd::RemoveReminder(owner, reminder, reply) => {
+                            let (o, id) = (owner_text(owner), reminder.to_string());
+                            let res = inner.locked(&o, |tx| keep::remove_reminder(tx, &o, &id));
+                            let _ = reply.send(res);
+                        }
+                        Cmd::Forget(owner, party, reply) => {
+                            let o = owner_text(owner);
+                            let res = inner.locked(&o, |tx| keep::forget(tx, &o, &party));
+                            let _ = reply.send(res);
+                        }
+                        Cmd::Take(take, reply) => {
+                            let _ = reply.send(inner.take(&take));
+                        }
+                        Cmd::StillDue(key, reply) => {
+                            let _ = reply.send(inner.still_due(&key));
+                        }
+                        Cmd::Confirm(keys, reply) => {
+                            let _ = reply.send(inner.confirm(&keys));
+                        }
+                        Cmd::NextWake(reply) => {
+                            let _ = reply.send(inner.next_wake());
+                        }
+                    }
+                }
+            })
+            .map_err(|_| Refusal::unavailable("failed to start database thread"))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Pg {
+                tx: Some(cmd_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(disconnected())
+            }
+        }
+    }
+
+    fn call<T>(&self, build: impl FnOnce(mpsc::Sender<Result<T>>) -> Cmd) -> Result<T> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let tx = self.tx.as_ref().ok_or_else(disconnected)?;
+        tx.send(build(reply_tx)).map_err(|_| disconnected())?;
+        reply_rx.recv().map_err(|_| disconnected())?
+    }
+}
+
+impl Clock for Pg {
+    fn put_events(&mut self, owner: Owner, events: &[EventTimes], now: Instant) -> Result<()> {
+        let events = events.to_vec();
+        self.call(|reply| Cmd::PutEvents(owner, events, now, reply))
+    }
+
+    fn remove_event(&mut self, owner: Owner, event: CalendarEventId) -> Result<()> {
+        self.call(|reply| Cmd::RemoveEvent(owner, event, reply))
+    }
+
+    fn add_reminders(&mut self, owner: Owner, alarms: &[Alarm], now: Instant) -> Result<()> {
+        let alarms = alarms.to_vec();
+        self.call(|reply| Cmd::AddReminders(owner, alarms, now, reply))
+    }
+
+    fn remove_reminder(&mut self, owner: Owner, reminder: ReminderId) -> Result<()> {
+        self.call(|reply| Cmd::RemoveReminder(owner, reminder, reply))
+    }
+
+    fn forget(&mut self, owner: Owner, party: &Party) -> Result<u64> {
+        let party = party.clone();
+        self.call(|reply| Cmd::Forget(owner, party, reply))
+    }
+
+    fn take(&mut self, take: &Take) -> Result<Batch> {
+        let take = *take;
+        self.call(|reply| Cmd::Take(take, reply))
+    }
+
+    fn still_due(&mut self, key: &DueKey) -> Result<bool> {
+        let key = key.clone();
+        self.call(|reply| Cmd::StillDue(key, reply))
+    }
+
+    fn confirm(&mut self, keys: &[DueKey]) -> Result<u64> {
+        let keys = keys.to_vec();
+        self.call(|reply| Cmd::Confirm(keys, reply))
+    }
+
+    fn next_wake(&mut self) -> Result<Option<Instant>> {
+        self.call(Cmd::NextWake)
     }
 }

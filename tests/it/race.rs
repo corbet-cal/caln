@@ -157,3 +157,159 @@ fn two_workers_extend_a_series_past_the_horizon_at_once() {
     assert_eq!(all.len(), 20);
     assert_eq!(all.into_iter().collect::<BTreeSet<_>>().len(), 20);
 }
+
+#[test]
+fn pg_deserialized_event_times_body_has_no_title() {
+    let server = TestPg::start();
+    let mut clock = Pg::connect(&server.conninfo(), "caln").expect("connect");
+    let raw = serde_json::json!({
+        "id": eid(1),
+        "sequence": 0,
+        "time": {
+            "Series": {
+                "floating": ZURICH,
+                "members": {
+                    "start": "2027-03-01T10:00:00",
+                    "timeZone": ZURICH,
+                    "duration": "PT1H",
+                    "title": "Secret Anna"
+                }
+            }
+        }
+    });
+    let ev: caln::EventTimes = serde_json::from_value(raw).expect("deserialize");
+    clock.put_events(owner(1), &[ev], at(NOW)).expect("put");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let body: String = rt.block_on(async {
+        let (client, connection) = tokio_postgres::connect(&server.conninfo(), NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(connection);
+        client
+            .query_one("SELECT body FROM caln.event LIMIT 1", &[])
+            .await
+            .expect("query")
+            .get(0)
+    });
+    assert!(!body.contains("Secret") && !body.contains("Anna"), "{body}");
+}
+
+#[test]
+fn pg_take_does_not_scan_leased_entries() {
+    let server = TestPg::start();
+    let mut clock = Pg::connect(&server.conninfo(), "caln").expect("connect");
+    for chunk in (0..5_000u64).step_by(1_000) {
+        let events: Vec<caln::EventTimes> = (chunk + 1..=chunk + 1_000)
+            .map(|n| meeting(n, 0, "2027-02-01T10:00:00"))
+            .collect();
+        clock.put_events(owner(1), &events, at(NOW)).expect("put");
+        let alarms: Vec<Alarm> = (chunk + 1..=chunk + 1_000)
+            .map(|n| alarm(n, n, before(0)))
+            .collect();
+        clock
+            .add_reminders(owner(1), &alarms, at(NOW))
+            .expect("add");
+    }
+    let later = ask("2027-03-01T00:00:00Z");
+    let mut leased = 0;
+    for _ in 0..10 {
+        leased += clock.take(&later).expect("take").due.len();
+    }
+    assert_eq!(leased, 5_000);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let plan = rt.block_on(async {
+        let (client, connection) = tokio_postgres::connect(&server.conninfo(), NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(connection);
+        client
+            .batch_execute("ANALYZE caln.entry")
+            .await
+            .expect("analyze");
+        let now = later.now.unix_ms();
+        let explain = |sql: &'static str| {
+            let client = &client;
+            async move {
+                let rows = client.query(sql, &[&now]).await.expect("explain");
+                rows.iter()
+                    .map(|r| r.get::<_, String>(0))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        };
+        let queue_plan = explain(
+            "EXPLAIN (ANALYZE, FORMAT TEXT) \
+             SELECT owner, reminder, occurrence, at FROM caln.entry \
+             WHERE active AND NOT confirmed AND at <= $1 AND lease_until IS NULL \
+             ORDER BY at, owner, reminder, occurrence LIMIT 500 FOR UPDATE SKIP LOCKED",
+        )
+        .await;
+        let leased_plan = explain(
+            "EXPLAIN (ANALYZE, FORMAT TEXT) \
+             SELECT owner, reminder, occurrence, at FROM caln.entry \
+             WHERE active AND NOT confirmed AND lease_until <= $1 AND at <= $1 \
+             ORDER BY lease_until, at, owner, reminder, occurrence LIMIT 500 FOR UPDATE SKIP LOCKED",
+        )
+        .await;
+        (queue_plan, leased_plan)
+    });
+    assert!(
+        plan.0.contains("entry_queue") && !plan.0.contains("Rows Removed by Filter"),
+        "{}",
+        plan.0
+    );
+    assert!(
+        plan.1.contains("entry_leased") && !plan.1.contains("Rows Removed by Filter"),
+        "{}",
+        plan.1
+    );
+}
+
+#[test]
+fn connect_and_use_inside_tokio_task() {
+    let server = TestPg::start();
+    for (multi, schema) in [(false, "caln_ct"), (true, "caln_mt")] {
+        let rt = if multi {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        }
+        .expect("runtime");
+        let conninfo = server.conninfo();
+        rt.block_on(async move {
+            tokio::spawn(async move {
+                for clock in [
+                    Box::new(caln::memory::Memory::default()) as Box<dyn Clock>,
+                    Box::new(Pg::connect(&conninfo, schema).expect("connect")) as Box<dyn Clock>,
+                ] {
+                    let mut clock = clock;
+                    clock
+                        .put_events(owner(1), &[meeting(1, 0, "2027-03-01T10:00:00")], at(NOW))
+                        .expect("put");
+                    clock
+                        .add_reminders(owner(1), &[alarm(1, 1, before(0))], at(NOW))
+                        .expect("add");
+                    let due = clock.take(&ask(LATER)).expect("take").due;
+                    assert_eq!(due.len(), 1);
+                    assert!(clock.still_due(&due[0].key).expect("still_due"));
+                    assert_eq!(clock.confirm(&[due[0].key.clone()]).expect("confirm"), 1);
+                    assert!(clock.next_wake().expect("next").is_none());
+                    drop(clock);
+                }
+            })
+            .await
+            .expect("task");
+        });
+    }
+}

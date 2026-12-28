@@ -1,6 +1,6 @@
 //! From an event and a reminder to the planned times. Pure: no store, no clock.
 
-use crate::{EventTimes, Moment, Time, Trigger};
+use crate::{Anchor, EventTimes, Moment, Time, Trigger};
 use crate::{Instant, Refusal, Result};
 use calz::jiff::civil::DateTime;
 use calz::jiff::tz::TimeZone;
@@ -17,6 +17,9 @@ pub(crate) const SLACK: i64 = 2 * DAY;
 pub(crate) const DONE: i64 = i64::MAX;
 /// A series with more occurrences than this is not searched for its end.
 const COUNTED: u64 = 10_000;
+/// 0000-01-01T00:00:00.000Z and 9999-12-31T23:59:59.999Z.
+const FIRST_MS: i64 = -62_167_219_200_000;
+const LAST_MS: i64 = 253_402_300_799_999;
 
 pub(crate) struct Item {
     pub occurrence: String,
@@ -31,6 +34,8 @@ pub(crate) struct Plan {
     /// Nothing can follow after the span asked for.
     pub done: bool,
     pub unplaced: bool,
+    /// Expansion stopped before reaching the end of the requested span.
+    pub stopped_early: bool,
 }
 
 pub(crate) fn unplaceable() -> Refusal {
@@ -64,19 +69,24 @@ pub(crate) fn ahead(moment: &Moment) -> (i64, i64) {
 fn planned(moment: &Moment, start: Timestamp, tz: &TimeZone) -> Option<i64> {
     let at = match *moment {
         Moment::Trigger(Trigger::At(at)) => at.unix_ms(),
-        Moment::Trigger(Trigger::BeforeStart(_)) => start.as_millisecond() - ahead(moment).0,
+        Moment::Trigger(Trigger::BeforeStart(_)) => start
+            .as_millisecond()
+            .saturating_sub(ahead(moment).0)
+            .clamp(FIRST_MS, LAST_MS),
         Moment::OnDay { days_before, at } => {
             let day = start.to_zoned_datetime(tz.clone()).date();
-            let day = day.checked_sub(i64::from(days_before).days()).ok()?;
+            let Some(day) = day.checked_sub(i64::from(days_before).days()).ok() else {
+                return Some(FIRST_MS);
+            };
             let wall = day
                 .at(0, 0, 0, 0)
                 .checked_add(i64::from(at.minutes()).minutes())
                 .ok()?;
             // jiff's default is the rule promised: after a gap, first of two.
-            wall.to_zoned_datetime(tz.clone())
-                .ok()?
-                .timestamp()
-                .as_millisecond()
+            let Ok(zoned) = wall.to_zoned_datetime(tz.clone()) else {
+                return Some(FIRST_MS);
+            };
+            zoned.timestamp().as_millisecond().clamp(FIRST_MS, LAST_MS)
         }
     };
     Instant::from_unix_ms(at).ok().map(Instant::unix_ms)
@@ -102,23 +112,30 @@ pub(crate) fn plan(event: &EventTimes, moment: &Moment, from: i64, to: i64, runn
             }
             let found = calz::zone(zone.as_str()).and_then(|tz| {
                 let t = Timestamp::from_millisecond(start.unix_ms()).ok()?;
-                planned(moment, t, &tz)
+                let occurrence = if matches!(moment, Moment::Trigger(Trigger::At(_))) {
+                    String::new()
+                } else {
+                    local(*start, &tz).ok()?
+                };
+                Some((occurrence, planned(moment, t, &tz)?))
             });
             match found {
-                Some(at) => {
-                    let item = Item {
-                        occurrence: String::new(),
-                        at,
-                    };
+                Some((occurrence, at)) => {
+                    let item = Item { occurrence, at };
                     out.items.push((item, end.unix_ms()));
                 }
                 None => out.unplaced = true,
             }
         }
-        Time::Series { floating, members } => series(
+        Time::Series {
+            floating,
+            members,
+            anchor,
+        } => series(
             &mut out,
             floating.as_str(),
             members,
+            *anchor,
             moment,
             from,
             to,
@@ -156,10 +173,82 @@ fn rule_end(members: &Map<String, Value>, rule: &Value) -> Option<i64> {
     rough(&last.strftime("%Y-%m-%dT%H:%M:%S").to_string())
 }
 
+/// Replaces overrides inside `span` that cannot be placed with
+/// `{"excluded": true}` so `calz::expand` can continue past them to later valid
+/// occurrences. Returns `None` if no override caused the failure.
+fn sanitize_unplaced_overrides(
+    members: &Map<String, Value>,
+    span: (Timestamp, Timestamp),
+    tz: &TimeZone,
+) -> Option<Map<String, Value>> {
+    let all = members.get("recurrenceOverrides")?.as_object()?;
+    let span_low = span.0.as_millisecond().saturating_sub(3 * DAY);
+    let span_high = span.1.as_millisecond().saturating_add(3 * DAY);
+    let mut bad = Vec::new();
+    for (key, patch) in all {
+        let Some(patch_obj) = patch.as_object() else {
+            bad.push(key.clone());
+            continue;
+        };
+        if patch_obj.get("excluded").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let key_rough = rough(key);
+        let moved_rough = patch_obj
+            .get("start")
+            .and_then(Value::as_str)
+            .and_then(rough);
+        let in_window = key_rough.is_none()
+            || key_rough.is_some_and(|t| (span_low..=span_high).contains(&t))
+            || moved_rough.is_some_and(|t| (span_low..=span_high).contains(&t));
+        if !in_window {
+            continue;
+        }
+        let Some(probe_start) = moved_rough.or(key_rough) else {
+            bad.push(key.clone());
+            continue;
+        };
+        let mut single = Map::new();
+        for field in [
+            "timeZone",
+            "duration",
+            "showWithoutTime",
+            "status",
+            calz::ZONE_CHECK,
+        ] {
+            if let Some(v) = members.get(field) {
+                single.insert(field.to_owned(), v.clone());
+            }
+        }
+        single.insert("start".to_owned(), key.clone().into());
+        for (k, v) in patch_obj {
+            single.insert(k.clone(), v.clone());
+        }
+        let probe_span = (stamp(probe_start - 3 * DAY), stamp(probe_start + 3 * DAY));
+        if calz::expand(&single, probe_span, tz).unplaced.is_some() {
+            bad.push(key.clone());
+        }
+    }
+    if bad.is_empty() {
+        return None;
+    }
+    let mut sanitized = members.clone();
+    if let Some(Value::Object(ov)) = sanitized.get_mut("recurrenceOverrides") {
+        let mut excluded = Map::new();
+        excluded.insert("excluded".to_owned(), Value::Bool(true));
+        for key in bad {
+            ov.insert(key, Value::Object(excluded.clone()));
+        }
+    }
+    Some(sanitized)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn series(
     out: &mut Plan,
     floating: &str,
     members: &Map<String, Value>,
+    anchor: Option<Anchor>,
     moment: &Moment,
     from: i64,
     to: i64,
@@ -179,11 +268,10 @@ fn series(
         }
         return;
     }
-    let (Some(tz), Some(start)) = (
-        calz::zone(floating),
-        members.get("start").and_then(Value::as_str).and_then(rough),
-    ) else {
+    let start_str = members.get("start").and_then(Value::as_str);
+    let (Some(tz), Some(start)) = (calz::zone(floating), start_str.and_then(rough)) else {
         out.unplaced = true;
+        out.stopped_early = true;
         return;
     };
     let rules: Vec<&Value> = members
@@ -233,24 +321,45 @@ fn series(
             .try_fold(i64::MIN, |max, end| Some(max.max(end?)));
         out.done = end.is_some_and(|end| to.saturating_add(near) - SLACK > end.max(last) + SLACK);
     }
-    let found = calz::expand(members, span, &tz);
+    let mut found = calz::expand(members, span, &tz);
     out.unplaced = found.unplaced.is_some();
+    if found.unplaced.is_some()
+        && let Some(sanitized) = sanitize_unplaced_overrides(members, span, &tz)
+    {
+        found = calz::expand(&sanitized, span, &tz);
+    }
+    out.stopped_early = found.unplaced.is_some();
     for occurrence in found.occurrences {
         if occurrence.event.get("status").as_deref() == Some(&Value::from("cancelled")) {
             continue;
         }
         let zone = occurrence.zone.as_deref().and_then(calz::zone);
         let zone = zone.as_ref().unwrap_or(&tz);
-        let Some(at) = planned(moment, occurrence.start, zone) else {
+        let (occ_start, end) = if let Some(a) = anchor {
+            let ms = if occurrence.recurrence_id.as_deref() == start_str {
+                a.first_start.unix_ms()
+            } else {
+                occurrence.start.as_millisecond() + a.first_start.unix_ms().rem_euclid(1000)
+            };
+            let Ok(ts) = Timestamp::from_millisecond(ms) else {
+                out.unplaced = true;
+                continue;
+            };
+            (ts, ms.saturating_add(a.duration_ms))
+        } else {
+            (occurrence.start, occurrence.end.as_millisecond())
+        };
+        let Some(at) = planned(moment, occ_start, zone) else {
             out.unplaced = true;
             continue;
         };
-        let end = occurrence.end.as_millisecond();
         if windowed && !(at < to && (at >= from || end >= running)) {
             continue;
         }
         let item = Item {
-            occurrence: occurrence.recurrence_id.unwrap_or_default(),
+            occurrence: occurrence
+                .recurrence_id
+                .unwrap_or_else(|| start_str.unwrap_or_default().to_owned()),
             at,
         };
         out.items.push((item, end));
