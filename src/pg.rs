@@ -6,10 +6,11 @@
 
 use crate::keep::{self, EventRow, ReminderRow, Rows, owner_text, party_text};
 use crate::{
-    Alarm, Batch, CalendarEventId, Clock, DueKey, EnvelopeId, EventTimes, Instant, Owner, Party,
+    Alarm, Batch, CalendarEventId, Clock, Due, DueKey, EnvelopeId, EventTimes, Instant, Owner,
+    Party,
 };
 use crate::{Refusal, ReminderId, Result, Take};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use tokio::runtime::Runtime;
@@ -48,6 +49,7 @@ CREATE INDEX IF NOT EXISTS entry_leased ON {s}.entry (lease_until, at, owner, re
 #[derive(Clone, Copy)]
 enum Q {
     Lock,
+    TryLock,
     Event,
     SaveEvent,
     Reminder,
@@ -60,15 +62,17 @@ enum Q {
     Deactivate,
     DeleteAll,
     Stale,
+    Release,
     Claim,
     StillDue,
     Confirm,
     Wake,
 }
 
-const SQL: [&str; 17] = [
+const SQL: [&str; 19] = [
     "INSERT INTO {s}.owner_lock VALUES ($1) \
      ON CONFLICT (owner) DO UPDATE SET owner = EXCLUDED.owner",
+    "SELECT 1 FROM {s}.owner_lock WHERE owner = $1 FOR UPDATE SKIP LOCKED",
     "SELECT sequence, body FROM {s}.event WHERE owner = $1 AND id = $2",
     "INSERT INTO {s}.event VALUES ($1, $2, $3, $4) \
      ON CONFLICT (owner, id) DO UPDATE SET sequence = $3, body = $4",
@@ -92,22 +96,17 @@ const SQL: [&str; 17] = [
     "DELETE FROM {s}.entry WHERE owner = $1 AND reminder = $2",
     "SELECT owner, id FROM {s}.reminder \
      WHERE expanded_to <= $1 AND expanded_to < 9223372036854775807 \
+       AND owner <> ALL ($2::text[]) \
      ORDER BY expanded_to LIMIT 500",
-    "WITH unleased AS MATERIALIZED ( \
+    "UPDATE {s}.entry e SET lease_until = NULL FROM ( \
+         SELECT owner, reminder, occurrence, at FROM {s}.entry \
+         WHERE active AND NOT confirmed AND lease_until <= $1 FOR UPDATE SKIP LOCKED) f \
+     WHERE e.owner = f.owner AND e.reminder = f.reminder \
+       AND e.occurrence = f.occurrence AND e.at = f.at",
+    "WITH free AS MATERIALIZED ( \
          SELECT owner, reminder, occurrence, at FROM {s}.entry \
          WHERE active AND NOT confirmed AND at <= $1 AND lease_until IS NULL \
          ORDER BY at, owner, reminder, occurrence LIMIT $2 FOR UPDATE SKIP LOCKED), \
-     expired AS MATERIALIZED ( \
-         SELECT owner, reminder, occurrence, at FROM {s}.entry \
-         WHERE active AND NOT confirmed AND lease_until <= $1 AND at <= $1 \
-         ORDER BY lease_until, at, owner, reminder, occurrence LIMIT $2 FOR UPDATE SKIP LOCKED), \
-     free AS MATERIALIZED ( \
-         SELECT owner, reminder, occurrence, at FROM ( \
-             SELECT * FROM unleased \
-             UNION ALL \
-             SELECT * FROM expired \
-         ) u \
-         ORDER BY at, owner, reminder, occurrence LIMIT $2), \
      mine AS ( \
          UPDATE {s}.entry e SET lease_until = $3 FROM free f \
          WHERE e.owner = f.owner AND e.reminder = f.reminder \
@@ -119,7 +118,8 @@ const SQL: [&str; 17] = [
     "SELECT 1 FROM {s}.entry e \
      JOIN {s}.reminder r ON r.owner = e.owner AND r.id = e.reminder \
      WHERE e.owner = $1 AND e.reminder = $2 AND e.occurrence = $3 AND e.at = $4 \
-       AND e.active AND NOT e.confirmed AND r.body IS NOT NULL",
+       AND e.active AND NOT e.confirmed AND r.body IS NOT NULL \
+       AND e.lease_until = $5 AND e.lease_until > $6",
     "UPDATE {s}.entry e SET confirmed = true \
      FROM unnest($2::text[], $3::text[], $4::bigint[]) AS k (reminder, occurrence, at) \
      WHERE e.owner = $1 AND e.reminder = k.reminder AND e.occurrence = k.occurrence \
@@ -149,7 +149,8 @@ enum Cmd {
     RemoveReminder(Owner, ReminderId, mpsc::Sender<Result<()>>),
     Forget(Owner, Party, mpsc::Sender<Result<u64>>),
     Take(Take, mpsc::Sender<Result<Batch>>),
-    StillDue(DueKey, mpsc::Sender<Result<bool>>),
+    /// The key, the end of the lease, now.
+    StillDue(DueKey, i64, i64, mpsc::Sender<Result<bool>>),
     Confirm(Vec<DueKey>, mpsc::Sender<Result<u64>>),
     NextWake(mpsc::Sender<Result<Option<Instant>>>),
 }
@@ -370,41 +371,36 @@ impl PgInner {
         Ok(out)
     }
 
-    /// Writes out every series that is used up, a transaction per owner.
-    /// Returns whether any reminder was extended.
+    /// Writes out every series that is used up, a transaction per owner. An owner another worker is busy with is
+    /// left to it, so that one owner never holds up the others. Returns whether any series was written out.
     fn extend_all(&mut self, now: i64, batch: &mut Batch) -> Result<bool> {
         let mut extended = false;
-        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut busy: Vec<String> = Vec::new();
         loop {
             let tx = self.begin()?;
-            let found = tx.rows(Q::Stale, &[&now])?;
+            let found = tx.rows(Q::Stale, &[&now, &busy])?;
             tx.commit()?;
-            let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for row in found {
-                let owner: String = row.get(0);
-                let id: String = row.get(1);
-                if visited.insert((owner.clone(), id.clone())) {
-                    by_owner.entry(owner).or_default().push(id);
-                }
-            }
-            if by_owner.is_empty() {
+            if found.is_empty() {
                 return Ok(extended);
             }
-            extended = true;
+            let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for row in found {
+                by_owner.entry(row.get(0)).or_default().push(row.get(1));
+            }
             for (owner, ids) in by_owner {
-                let unplaced = self.locked(&owner, |tx| {
-                    let mut unplaced = Vec::new();
-                    for id in &ids {
-                        if keep::extend(tx, &owner, id, now)? {
-                            unplaced.push(ReminderId::parse(id)?);
-                        }
-                    }
-                    Ok(unplaced)
-                })?;
+                let mut tx = self.begin()?;
+                if tx.rows(Q::TryLock, &[&owner])?.is_empty() {
+                    busy.push(owner);
+                    continue;
+                }
                 let who = keep::owner_of(&owner)?;
-                batch
-                    .unplaced
-                    .extend(unplaced.into_iter().map(|id| (who, id)));
+                for id in &ids {
+                    if keep::extend(&mut tx, &owner, id, now)? {
+                        batch.unplaced.push((who, ReminderId::parse(id)?));
+                    }
+                }
+                tx.commit()?;
+                extended = true;
             }
         }
     }
@@ -423,6 +419,7 @@ impl PgInner {
         let until = shifted.saturating_add(keep::millis(take.lease));
         let tx = self.begin()?;
         let limit = i64::from(take.limit);
+        tx.run(Q::Release, &[&now])?;
         for row in tx.rows(Q::Claim, &[&now, &limit, &until])? {
             let alarm: Alarm = read(row.get(3))?.ok_or_else(keep::damaged)?;
             let owner: String = row.get(0);
@@ -434,19 +431,23 @@ impl PgInner {
                 row.get(2),
                 alarm,
                 envelope_id,
+                until,
             )?);
         }
         tx.commit()?;
         Ok(batch)
     }
 
-    fn still_due(&mut self, key: &DueKey) -> Result<bool> {
+    fn still_due(&mut self, key: &DueKey, lease: i64, now: i64) -> Result<bool> {
         let owner = owner_text(key.owner);
         let reminder = key.reminder.to_string();
         let at = key.at.unix_ms();
         self.locked(&owner, |tx| {
             Ok(!tx
-                .rows(Q::StillDue, &[&owner, &reminder, &key.occurrence, &at])?
+                .rows(
+                    Q::StillDue,
+                    &[&owner, &reminder, &key.occurrence, &at, &lease, &now],
+                )?
                 .is_empty())
         })
     }
@@ -545,8 +546,8 @@ impl Pg {
                         Cmd::Take(take, reply) => {
                             let _ = reply.send(inner.take(&take));
                         }
-                        Cmd::StillDue(key, reply) => {
-                            let _ = reply.send(inner.still_due(&key));
+                        Cmd::StillDue(key, lease, now, reply) => {
+                            let _ = reply.send(inner.still_due(&key, lease, now));
                         }
                         Cmd::Confirm(keys, reply) => {
                             let _ = reply.send(inner.confirm(&keys));
@@ -611,9 +612,9 @@ impl Clock for Pg {
         self.call(|reply| Cmd::Take(take, reply))
     }
 
-    fn still_due(&mut self, key: &DueKey) -> Result<bool> {
-        let key = key.clone();
-        self.call(|reply| Cmd::StillDue(key, reply))
+    fn still_due(&mut self, due: &Due, now: Instant) -> Result<bool> {
+        let (key, lease) = (due.key.clone(), due.lease_until.unix_ms());
+        self.call(|reply| Cmd::StillDue(key, lease, now.unix_ms(), reply))
     }
 
     fn confirm(&mut self, keys: &[DueKey]) -> Result<u64> {

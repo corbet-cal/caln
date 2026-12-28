@@ -302,7 +302,7 @@ fn connect_and_use_inside_tokio_task() {
                         .expect("add");
                     let due = clock.take(&ask(LATER)).expect("take").due;
                     assert_eq!(due.len(), 1);
-                    assert!(clock.still_due(&due[0].key).expect("still_due"));
+                    assert!(clock.still_due(&due[0], at(LATER)).expect("still_due"));
                     assert_eq!(clock.confirm(&[due[0].key.clone()]).expect("confirm"), 1);
                     assert!(clock.next_wake().expect("next").is_none());
                     drop(clock);
@@ -312,4 +312,43 @@ fn connect_and_use_inside_tokio_task() {
             .expect("task");
         });
     }
+}
+
+#[test]
+fn an_owner_somebody_is_busy_with_does_not_hold_up_the_others() {
+    let (server, mut clock) = seeded(1);
+    let daily = serde_json::json!({
+        "start": "2027-02-01T10:00:00", "timeZone": ZURICH, "duration": "PT1H",
+        "recurrenceRule": {"frequency": "daily"},
+    });
+    let events = [event(1, 0, ZURICH, daily)];
+    clock.put_events(owner(2), &events, at(NOW)).expect("put");
+    let series = [alarm(9, 1, before(0))];
+    clock
+        .add_reminders(owner(2), &series, at(NOW))
+        .expect("add");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let holder = rt.block_on(async {
+        let (client, connection) = tokio_postgres::connect(&server.conninfo(), NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(connection);
+        client
+    });
+    let lock = "BEGIN; SELECT 1 FROM caln.owner_lock WHERE owner IN \
+                (SELECT owner FROM caln.reminder WHERE expanded_to < 9223372036854775807) FOR UPDATE";
+    rt.block_on(holder.batch_execute(lock)).expect("hold");
+    let mut take = ask(LATER);
+    take.limit = 500;
+    // a wait for the lock would end in the statement timeout
+    let due = clock.take(&take).expect("take").due;
+    assert!(due.iter().any(|d| d.key.owner == owner(1)));
+    rt.block_on(holder.batch_execute("ROLLBACK"))
+        .expect("release");
+    let more = clock.take(&take).expect("take").due;
+    assert!(more.iter().any(|d| d.key.owner == owner(2)));
 }

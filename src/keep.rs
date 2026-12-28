@@ -96,6 +96,7 @@ pub(crate) fn due(
     at: i64,
     alarm: Alarm,
     envelope_id: EnvelopeId,
+    lease_until: i64,
 ) -> Result<Due> {
     Ok(Due {
         missed: take.now.unix_ms().saturating_sub(at) > millis(take.missed_after),
@@ -107,6 +108,7 @@ pub(crate) fn due(
         },
         event: alarm.event,
         envelope_id,
+        lease_until: Instant::from_unix_ms(lease_until)?,
         to: alarm.to,
         rule: alarm.rule,
         about: alarm.about,
@@ -130,6 +132,8 @@ fn is_cancelled(event: &EventTimes) -> bool {
 fn next_expanded_to(found: &plan::Plan, current: i64, to: i64, now: i64) -> i64 {
     if found.stopped_early {
         let written = found.items.iter().map(|(i, _)| i.at.saturating_add(1));
+        // a new reminder comes in as written out to the end
+        let current = if current == DONE { i64::MIN } else { current };
         written
             .fold(current, i64::max)
             .max(now.saturating_add(RETRY))
@@ -245,13 +249,17 @@ pub(crate) fn put_events(
         placeable(event)?;
     }
     for event in events {
+        let mut event = event.clone();
         let id = event.id.to_string();
         if let Some(old) = rows.event(owner, &id)? {
             let Some(body) = old.body else {
                 continue;
             };
+            if event.sequence == old.sequence {
+                event.keep_cancelled(&body);
+            }
             if event.sequence < old.sequence
-                || *event == body
+                || event == body
                 || (event.sequence == old.sequence && is_cancelled(&body))
             {
                 continue;
@@ -269,7 +277,7 @@ pub(crate) fn put_events(
         rows.save_event(owner, &id, &row)?;
         for reminder in &reminders {
             let row = rows.reminder(owner, reminder)?.ok_or_else(damaged)?;
-            replan(rows, owner, reminder, row, event, now.unix_ms())?;
+            replan(rows, owner, reminder, row, &event, now.unix_ms())?;
         }
     }
     Ok(())

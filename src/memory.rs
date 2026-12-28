@@ -3,7 +3,8 @@
 use crate::keep::{self, EventRow, ReminderRow, Rows, owner_text, party_text};
 use crate::plan::DONE;
 use crate::{
-    Alarm, Batch, CalendarEventId, Clock, DueKey, EnvelopeId, EventTimes, Instant, Owner, Party,
+    Alarm, Batch, CalendarEventId, Clock, Due, DueKey, EnvelopeId, EventTimes, Instant, Owner,
+    Party,
 };
 use crate::{ReminderId, Result, Take};
 use std::collections::{BTreeMap, BTreeSet};
@@ -257,18 +258,9 @@ impl Clock for Memory {
         let now = take.now.unix_ms();
         let started = std::time::Instant::now();
         let mut extended = false;
-        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
         let mut batch = Batch::default();
         // Series are written out first, so that the oldest really is first.
-        while let Some((to, owner, id)) = self
-            .stale
-            .iter()
-            .take_while(|(to, ..)| *to <= now)
-            .find(|(_, o, r)| !visited.contains(&(o.clone(), r.clone())))
-            .cloned()
-        {
-            let _ = to;
-            visited.insert((owner.clone(), id.clone()));
+        while let Some((_, owner, id)) = self.stale.first().filter(|(to, ..)| *to <= now).cloned() {
             extended = true;
             if keep::extend(self, &owner, &id, now)? {
                 let reminder = ReminderId::parse(&id)?;
@@ -318,14 +310,22 @@ impl Clock for Memory {
             let envelope_id = state.envelope_id;
             self.leased
                 .insert((until, at, owner.clone(), reminder, occurrence.clone()));
-            batch
-                .due
-                .push(keep::due(take, &owner, occurrence, at, alarm, envelope_id)?);
+            batch.due.push(keep::due(
+                take,
+                &owner,
+                occurrence,
+                at,
+                alarm,
+                envelope_id,
+                until,
+            )?);
         }
         Ok(batch)
     }
 
-    fn still_due(&mut self, key: &DueKey) -> Result<bool> {
+    fn still_due(&mut self, due: &Due, now: Instant) -> Result<bool> {
+        let key = &due.key;
+        let lease = due.lease_until;
         let owner = owner_text(key.owner);
         let reminder = key.reminder.to_string();
         let entry = (
@@ -334,10 +334,9 @@ impl Clock for Memory {
             key.occurrence.clone(),
             key.at.unix_ms(),
         );
-        let active_entry = self
-            .entries
-            .get(&entry)
-            .is_some_and(|s| s.active && !s.confirmed);
+        let active_entry = self.entries.get(&entry).is_some_and(|s| {
+            s.active && !s.confirmed && s.lease_until == Some(lease.unix_ms()) && lease > now
+        });
         let active_reminder = self
             .reminders
             .get(&(owner, reminder))

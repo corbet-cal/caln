@@ -266,6 +266,28 @@ impl EventTimes {
         })
     }
 
+    /// At the same sequence nothing comes back: an occurrence `old` has cancelled stays cancelled, whichever of
+    /// the two messages is the later one. Bringing it back takes a higher sequence.
+    pub(crate) fn keep_cancelled(&mut self, old: &EventTimes) {
+        let (Time::Series { members: new, .. }, Time::Series { members: old, .. }) =
+            (&mut self.time, &old.time)
+        else {
+            return;
+        };
+        let cancelled = |patch: &Value| {
+            patch.get("excluded") == Some(&Value::Bool(true))
+                || patch.get("status").and_then(Value::as_str) == Some("cancelled")
+        };
+        let gone = old.get("recurrenceOverrides").and_then(Value::as_object);
+        for (at, patch) in gone.into_iter().flatten().filter(|(_, p)| cancelled(p)) {
+            let all = new.entry("recurrenceOverrides").or_insert(Value::Null);
+            if all.is_null() {
+                *all = Value::Object(Map::new());
+            }
+            all[at] = patch.clone();
+        }
+    }
+
     pub(crate) fn time(&self) -> &Time {
         &self.time
     }
@@ -364,7 +386,10 @@ pub struct DueKey {
 pub struct Due {
     pub key: DueKey,
     pub event: CalendarEventId,
+    /// The same each time this report is given out, so that a receiver knows a repetition.
     pub envelope_id: EnvelopeId,
+    /// Until then nobody else gets it. It also names the lease in [`Clock::still_due`].
+    pub lease_until: Instant,
     pub to: Option<Party>,
     pub rule: Option<String>,
     pub about: Option<Reference>,
@@ -379,14 +404,15 @@ impl fmt::Debug for Due {
             .field("key", &self.key)
             .field("event", &self.event)
             .field("envelope_id", &self.envelope_id)
+            .field("lease_until", &self.lease_until)
             .field("missed", &self.missed)
             .finish_non_exhaustive()
     }
 }
 
 impl Due {
-    /// The root's `cal.reminder.due`: ids only.
-    pub fn change(&self) -> Change {
+    /// The root's `cal.reminder.due`: ids only. Not public: it lacks what [`Due::data`] adds.
+    fn change(&self) -> Change {
         Change::ReminderDue {
             reminder: self.key.reminder,
             event: self.event,
@@ -485,8 +511,9 @@ pub trait Clock {
     /// What is due up to `now` and not leased to somebody, at most `limit`.
     fn take(&mut self, take: &Take) -> Result<Batch>;
 
-    /// Whether a leased report is still valid to send.
-    fn still_due(&mut self, key: &DueKey) -> Result<bool>;
+    /// Whether a report may still be sent: the lease it came with is not over and nothing was cancelled, moved
+    /// or forgotten since. To be asked right before sending.
+    fn still_due(&mut self, due: &Due, now: Instant) -> Result<bool>;
 
     /// Settles reports. Confirming again, or confirming a time that no longer
     /// holds, changes nothing. Returns how many were settled by this call.
