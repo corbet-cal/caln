@@ -8,8 +8,7 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-# The calendar family's root in its next form, which is not published yet: by path until it is.
-cal = { path = "../growth/cal" }
+cal = { git = "https://git.corbet.ch/corbet-cal/cal.git", rev = "a284a32989f762c60effec9704469e8ddeecd315" }
 calz = { git = "https://git.corbet.ch/corbet-cal/calz.git", rev = "07ec0c6dfaa159050c7ff8ab1049e9919c93e853" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

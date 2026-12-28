@@ -4,14 +4,19 @@ project = "caln"
 [render]
 render_schema = 3
 
-# Formatting, Clippy with warnings denied and the tests.
-[checks.test]
+# Formatting and Clippy with warnings denied. The tests start a PostgreSQL of their own (tests/it/pg.rs), so they run
+# inside `nix shell` with one.
+[checks.lint]
 kind = "cargo"
-actions = ["fmt", "clippy", "test"]
+actions = ["fmt", "clippy"]
+
+[checks.test]
+kind = "commands"
+commands = [["nix", "shell", "nixpkgs#postgresql_17", "--command", "cargo", "test", "--locked"]]
 
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test"]
+checks = ["lint", "test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
