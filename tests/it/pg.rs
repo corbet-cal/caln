@@ -18,14 +18,14 @@ fn tool(name: &str) -> PathBuf {
 }
 
 /// Its output goes nowhere: a started server would keep a pipe open.
-fn run(command: &mut Command) {
+fn succeeds(command: &mut Command) -> bool {
     use std::process::Stdio;
-    let status = command
+    command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .expect("PostgreSQL programs: set CALN_PG_BIN");
-    assert!(status.success(), "{command:?} failed");
+        .expect("PostgreSQL programs: set CALN_PG_BIN")
+        .success()
 }
 
 impl TestPg {
@@ -36,12 +36,9 @@ impl TestPg {
             .prefix("pg")
             .tempdir_in(&base)
             .expect("temporary folder");
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("free loopback port")
-            .port();
         let data = dir.path().join("d");
-        run(Command::new(tool("initdb")).arg("-D").arg(&data).args([
+        let mut initdb = Command::new(tool("initdb"));
+        assert!(succeeds(initdb.arg("-D").arg(&data).args([
             "-A",
             "trust",
             "-U",
@@ -50,18 +47,26 @@ impl TestPg {
             "-E",
             "UTF8",
             "--locale=C",
-        ]));
-        let options = format!(
-            "-h 127.0.0.1 -p {port} -c unix_socket_directories= -c fsync=off \
-             -c synchronous_commit=off -c full_page_writes=off"
-        );
-        run(Command::new(tool("pg_ctl"))
-            .arg("-D")
-            .arg(&data)
-            .args(["-o", &options, "-l"])
-            .arg(dir.path().join("postgres.log"))
-            .args(["-w", "start"]));
-        Self { dir, port }
+        ])));
+        // Between the choice of a free port and the start somebody else can take it, so a start is tried again.
+        let log = dir.path().join("postgres.log");
+        for _ in 0..5 {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .expect("free loopback port")
+                .port();
+            let options = format!(
+                "-h 127.0.0.1 -p {port} -c unix_socket_directories= -c fsync=off \
+                 -c synchronous_commit=off -c full_page_writes=off"
+            );
+            let mut start = Command::new(tool("pg_ctl"));
+            start.arg("-D").arg(&data).args(["-o", &options, "-l"]);
+            if succeeds(start.arg(&log).args(["-w", "start"])) {
+                return Self { dir, port };
+            }
+        }
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        panic!("PostgreSQL does not start:\n{log}");
     }
 
     pub fn conninfo(&self) -> String {
