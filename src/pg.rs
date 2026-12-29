@@ -126,9 +126,9 @@ const SQL: [&str; 19] = [
        AND e.at = k.at AND e.active AND NOT e.confirmed",
     "SELECT LEAST( \
          (SELECT min(at) FROM {s}.entry \
-          WHERE active AND NOT confirmed AND lease_until IS NULL), \
+          WHERE active AND NOT confirmed AND lease_until IS NULL AND at > $1), \
          (SELECT min(lease_until) FROM {s}.entry \
-          WHERE active AND NOT confirmed AND lease_until IS NOT NULL), \
+          WHERE active AND NOT confirmed AND lease_until > $1), \
          (SELECT min(expanded_to) FROM {s}.reminder \
           WHERE expanded_to > $1 AND expanded_to < 9223372036854775807))",
 ];
@@ -175,8 +175,8 @@ impl Drop for Pg {
 struct PgInner {
     client: Client,
     statements: Vec<Statement>,
-    /// The time of the last `take`, if it left out an owner another worker was busy with.
-    left_out: Option<i64>,
+    /// The time of the last `take`, if it found nothing to give out and nothing was written here since.
+    nothing_at: Option<i64>,
     // last, so that the connection's task outlives the client
     rt: Runtime,
 }
@@ -347,7 +347,7 @@ impl PgInner {
         Ok(PgInner {
             client,
             statements,
-            left_out: None,
+            nothing_at: None,
             rt,
         })
     }
@@ -365,8 +365,9 @@ impl PgInner {
     }
 
     /// One transaction under the owner's lock; dropped on an error, which
-    /// takes back what it wrote.
+    /// takes back what it wrote. What it writes may be due at once.
     fn locked<T>(&mut self, owner: &str, work: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
+        self.nothing_at = None;
         let mut tx = self.begin()?;
         tx.run(Q::Lock, &[&owner])?;
         let out = work(&mut tx)?;
@@ -384,7 +385,6 @@ impl PgInner {
             let found = tx.rows(Q::Stale, &[&now, &busy])?;
             tx.commit()?;
             if found.is_empty() {
-                self.left_out = (!busy.is_empty()).then_some(now);
                 return Ok(extended);
             }
             let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -439,11 +439,12 @@ impl PgInner {
             )?);
         }
         tx.commit()?;
+        self.nothing_at = batch.due.is_empty().then_some(now);
         Ok(batch)
     }
 
-    /// Asks what is committed and waits for nobody: a change somebody is still writing has not happened yet for him
-    /// either. Waiting for it would hold up the reports of all others, and the lease could run out meanwhile.
+    /// Asks what is committed and waits for nobody: a change that is still being written has not happened yet.
+    /// Waiting for it would hold up the reports of all others, and the lease could run out meanwhile.
     fn still_due(&mut self, key: &DueKey, lease: i64, now: i64) -> Result<bool> {
         let owner = owner_text(key.owner);
         let reminder = key.reminder.to_string();
@@ -475,18 +476,23 @@ impl PgInner {
         Ok(settled)
     }
 
-    /// What the last `take` left to a busy worker is looked at again a second later, not at once: asking without a
-    /// pause until that worker is done would only keep a processor busy.
+    /// What is overdue although the last `take` found nothing is held by another worker. It is asked for again a
+    /// second later, not at once: asking without a pause until that worker is done would only keep a processor busy.
     fn next_wake(&mut self) -> Result<Option<Instant>> {
-        let left_out = self.left_out;
+        let nothing_at = self.nothing_at;
         let tx = self.begin()?;
-        let found: Option<i64> = tx
-            .rows(Q::Wake, &[&left_out.unwrap_or(i64::MIN)])?
-            .first()
-            .and_then(|r| r.get::<_, Option<i64>>(0));
+        let after = |time: i64| -> Result<Option<i64>> {
+            let rows = tx.rows(Q::Wake, &[&time])?;
+            Ok(rows.first().and_then(|r| r.get::<_, Option<i64>>(0)))
+        };
+        let mut next = after(i64::MIN)?;
+        if let (Some(first), Some(asked)) = (next, nothing_at)
+            && first <= asked
+        {
+            let again = asked.saturating_add(1000);
+            next = Some(after(asked)?.map_or(again, |t| t.min(again)));
+        }
         tx.commit()?;
-        let again = left_out.map(|t| t.saturating_add(1000));
-        let next = found.into_iter().chain(again).min();
         next.map(Instant::from_unix_ms).transpose()
     }
 }

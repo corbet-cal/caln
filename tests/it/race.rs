@@ -81,6 +81,9 @@ fn an_entry_held_by_another_transaction_is_passed_over() {
     let got: Vec<_> = clock.take(&ask(LATER)).expect("take").due;
     let got: Vec<_> = got.iter().map(|d| d.key.reminder).collect();
     assert_eq!(got, [rid(2), rid(3)]);
+    assert!(clock.take(&ask(LATER)).expect("take").due.is_empty());
+    let wake = clock.next_wake().expect("wake").expect("something to do");
+    assert!(wake > at(LATER));
     rt.block_on(holder.batch_execute("ROLLBACK"))
         .expect("release");
     let rest = clock.take(&ask(LATER)).expect("take").due;
@@ -347,7 +350,8 @@ fn an_owner_somebody_is_busy_with_does_not_hold_up_the_others() {
     // a wait for the lock would end in the statement timeout
     let due = clock.take(&take).expect("take").due;
     assert!(due.iter().any(|d| d.key.owner == owner(1)));
-    // what was left out is asked for again soon, but not at once and not again and again
+    // once only what is held is left, it is asked for again soon, but not again and again without a pause
+    assert!(clock.take(&take).expect("take").due.is_empty());
     let wake = clock.next_wake().expect("wake").expect("something to do");
     assert!(wake > at(LATER));
     rt.block_on(holder.batch_execute("ROLLBACK"))
