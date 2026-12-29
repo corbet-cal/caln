@@ -347,8 +347,16 @@ fn an_owner_somebody_is_busy_with_does_not_hold_up_the_others() {
     // a wait for the lock would end in the statement timeout
     let due = clock.take(&take).expect("take").due;
     assert!(due.iter().any(|d| d.key.owner == owner(1)));
+    // what was left out is asked for again soon, but not at once and not again and again
+    let wake = clock.next_wake().expect("wake").expect("something to do");
+    assert!(wake > at(LATER));
     rt.block_on(holder.batch_execute("ROLLBACK"))
         .expect("release");
     let more = clock.take(&take).expect("take").due;
-    assert!(more.iter().any(|d| d.key.owner == owner(2)));
+    let report = more.iter().find(|d| d.key.owner == owner(2));
+    let report = report.expect("the owner is no longer held");
+    // nor does the question before sending wait for whoever is busy with the owner
+    let lock = "BEGIN; SELECT 1 FROM caln.owner_lock FOR UPDATE";
+    rt.block_on(holder.batch_execute(lock)).expect("hold");
+    assert!(clock.still_due(report, at(LATER)).expect("ask"));
 }

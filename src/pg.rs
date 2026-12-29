@@ -130,7 +130,7 @@ const SQL: [&str; 19] = [
          (SELECT min(lease_until) FROM {s}.entry \
           WHERE active AND NOT confirmed AND lease_until IS NOT NULL), \
          (SELECT min(expanded_to) FROM {s}.reminder \
-          WHERE expanded_to < 9223372036854775807))",
+          WHERE expanded_to > $1 AND expanded_to < 9223372036854775807))",
 ];
 
 /// The message of the database can quote data, so it is not passed on.
@@ -175,6 +175,8 @@ impl Drop for Pg {
 struct PgInner {
     client: Client,
     statements: Vec<Statement>,
+    /// The time of the last `take`, if it left out an owner another worker was busy with.
+    left_out: Option<i64>,
     // last, so that the connection's task outlives the client
     rt: Runtime,
 }
@@ -345,6 +347,7 @@ impl PgInner {
         Ok(PgInner {
             client,
             statements,
+            left_out: None,
             rt,
         })
     }
@@ -381,6 +384,7 @@ impl PgInner {
             let found = tx.rows(Q::Stale, &[&now, &busy])?;
             tx.commit()?;
             if found.is_empty() {
+                self.left_out = (!busy.is_empty()).then_some(now);
                 return Ok(extended);
             }
             let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -438,18 +442,19 @@ impl PgInner {
         Ok(batch)
     }
 
+    /// Asks what is committed and waits for nobody: a change somebody is still writing has not happened yet for him
+    /// either. Waiting for it would hold up the reports of all others, and the lease could run out meanwhile.
     fn still_due(&mut self, key: &DueKey, lease: i64, now: i64) -> Result<bool> {
         let owner = owner_text(key.owner);
         let reminder = key.reminder.to_string();
         let at = key.at.unix_ms();
-        self.locked(&owner, |tx| {
-            Ok(!tx
-                .rows(
-                    Q::StillDue,
-                    &[&owner, &reminder, &key.occurrence, &at, &lease, &now],
-                )?
-                .is_empty())
-        })
+        let tx = self.begin()?;
+        let found = tx.rows(
+            Q::StillDue,
+            &[&owner, &reminder, &key.occurrence, &at, &lease, &now],
+        )?;
+        tx.commit()?;
+        Ok(!found.is_empty())
     }
 
     fn confirm(&mut self, keys: &[DueKey]) -> Result<u64> {
@@ -470,13 +475,18 @@ impl PgInner {
         Ok(settled)
     }
 
+    /// What the last `take` left to a busy worker is looked at again a second later, not at once: asking without a
+    /// pause until that worker is done would only keep a processor busy.
     fn next_wake(&mut self) -> Result<Option<Instant>> {
+        let left_out = self.left_out;
         let tx = self.begin()?;
-        let next: Option<i64> = tx
-            .rows(Q::Wake, &[])?
+        let found: Option<i64> = tx
+            .rows(Q::Wake, &[&left_out.unwrap_or(i64::MIN)])?
             .first()
             .and_then(|r| r.get::<_, Option<i64>>(0));
         tx.commit()?;
+        let again = left_out.map(|t| t.saturating_add(1000));
+        let next = found.into_iter().chain(again).min();
         next.map(Instant::from_unix_ms).transpose()
     }
 }
